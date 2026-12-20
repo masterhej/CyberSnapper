@@ -1,3 +1,5 @@
+![CyberSnapper — native open-source website screenshot studio for macOS, Windows, and Linux](docs/images/github-social-preview.png)
+
 <div align="center">
   <img src="assets/logo.png" width="190" alt="CyberSnapper camera logo">
   <h1>CyberSnapper</h1>
