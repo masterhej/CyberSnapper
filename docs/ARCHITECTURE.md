@@ -6,12 +6,12 @@ CyberSnapper separates presentation, orchestration, and untrusted web execution:
 
 | Process | Responsibility | Persistent state |
 |---|---|---|
-| `CyberSnapper` | Native Qt Widgets UI | Window/UI preferences only |
-| `cybersnapper-agent` | Single project owner, queue, schedules, REST API, tray | QSettings and project SQLite databases |
+| `CyberSnapper` | Native Nuski desktop UI | Window/UI preferences only (`ui.json`) |
+| `cybersnapper-agent` | Single project owner, queue, schedules, REST API, tray | JSON settings (`agent.json`) and project SQLite databases |
 | `cybersnapper-cli` | Native automation CLI | None; talks to the agent |
 | `worker/dist/main.cjs` | One capture job using Playwright and Sharp | Artifacts inside the selected project |
 
-GUI and CLI requests use versioned, length-prefixed JSON over `QLocalSocket`. The OS user is the IPC security boundary. The protocol rejects frames larger than 16 MiB.
+GUI and CLI requests use versioned, length-prefixed JSON over local IPC (`AF_UNIX` domain sockets on POSIX, Named Pipes on Windows). The OS user is the IPC security boundary. The protocol rejects frames larger than 16 MiB.
 
 The agent launches one worker process per active job and exchanges protocol-v2 newline-delimited JSON. The agent assigns final event sequence numbers, transactionally applies state changes with their events, and then broadcasts them to GUI/CLI/API consumers. Heartbeats detect a hung worker. Worker crashes become terminal failed jobs; persisted queued jobs are recovered in global FIFO order, while jobs left running after an agent crash are marked interrupted when the project reopens.
 
@@ -45,7 +45,7 @@ Inside the worker's route handler, the localhost/private-network policy is evalu
 
 REST v1 is disabled by default and binds to `127.0.0.1` only. All routes except health require a high-entropy bearer token. CyberSnapper stores only a SHA-256 token digest and compares digests without an early exit. Request bodies are capped at 1 MiB.
 
-The API server runs on a dedicated native thread. Requests marshal synchronously to the agent's Qt thread, so project and queue state retain single-owner semantics.
+The API server runs on a dedicated native thread. Requests marshal synchronously to the agent's `nuski::EventLoop` thread via `LoopCallGate`, so project and queue state retain single-owner semantics.
 
 ## Scheduling
 

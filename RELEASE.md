@@ -16,7 +16,7 @@ The workflow creates AppImage and tar.gz packages for Linux x64 and arm64, setup
 
 1. From GitHub Actions, run **Native Release** on the final candidate commit with `release_tag` left blank.
 2. Wait for all six platform/architecture package jobs and their package smoke tests to pass. A blank `release_tag` uploads workflow artifacts but does not create or modify a GitHub release.
-3. Download every rehearsal artifact. Confirm all twelve package names, install or extract each package on its target platform, run the packaged CLI with `--version`, and inspect that the application, agent, worker, Node runtime, Qt runtime, and bundled Chromium are present.
+3. Download every rehearsal artifact. Confirm all twelve package names, install or extract each package on its target platform, run the packaged CLI with `--version`, and inspect that the application, agent, worker, Node runtime, and bundled Chromium are present.
 4. Fix any problem in a new commit and repeat the full CI and rehearsal sequence. Do not tag a commit that has not passed rehearsal.
 
 ## 3. Freeze the final commit and tag

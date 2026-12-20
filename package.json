@@ -1,7 +1,7 @@
 {
   "name": "cybersnapper",
   "version": "2.4.1",
-  "description": "Native cross-platform website screenshot tool and portfolio mockup generator, powered by Qt and Playwright",
+  "description": "Native cross-platform website screenshot tool and portfolio mockup generator, powered by Nuski and Playwright",
   "scripts": {
     "build:worker": "node worker/build.mjs",
     "build:site": "node scripts/build-site.mjs",
@@ -25,11 +25,11 @@
     "responsive-design",
     "desktop-app",
     "cross-platform",
-    "qt",
+    "nuski",
     "playwright"
   ],
   "author": "CYBER BRAND",
-  "license": "ISC",
+  "license": "GPL-3.0-only",
   "type": "commonjs",
   "repository": {
     "type": "git",

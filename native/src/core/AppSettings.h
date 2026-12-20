@@ -9,7 +9,7 @@
 
 namespace CyberSnapper {
 
-// Atomic JSON-backed key/value settings store replacing QSettings.
+// Atomic JSON-backed key/value settings store.
 // Supports dotted/slash keys (e.g., "projects/recentRoots", "api/port").
 class AppSettings final {
 public:

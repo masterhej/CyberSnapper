@@ -2,7 +2,7 @@
 
 ## Local developer build
 
-Install Qt 6.8+, CMake 3.24+, a C++20 compiler, Node.js 20+, and npm. Then:
+Install CMake 3.24+, a C++20 compiler, SQLite3, libcurl, Node.js 20+, and npm. CMake resolves Nuski via `-DCYBERSNAPPER_NUSKI_DIR`, a sibling `../nuski` checkout, an installed package, or `FetchContent`. Then:
 
 ```bash
 npm install
@@ -18,7 +18,7 @@ ctest --test-dir build/native --output-on-failure
 
 ## Documentation screenshots and website
 
-The repository can seed a deterministic project, start an isolated agent, and capture the real Qt interface without contacting live URLs during normal docs or CI builds. It uses committed light and dark captures of the public CYBER BRAND homepage. Build the native targets first, then run:
+The repository can seed a deterministic project, start an isolated agent, and capture the real native Nuski interface without contacting live URLs during normal docs or CI builds. It uses committed light and dark captures of the public CYBER BRAND homepage. Build the native targets first, then run:
 
 ```bash
 npm run screenshots:docs
@@ -29,7 +29,7 @@ The screenshot source files are written to `docs/images/`. The Pages build is st
 
 To intentionally refresh the six committed CYBER BRAND desktop/tablet/mobile source captures from `https://cyberbrand.net/`, run `npm run screenshots:sources`. That explicit command is the only documentation step that requires network access; it fixes the site theme and pauses motion before capture. Review the resulting light and dark images before regenerating `docs/images/`.
 
-On Linux, the screenshot command uses Qt's offscreen platform automatically. If the host applies a local-socket sandbox, grant the command permission to create its isolated IPC socket while keeping its filesystem state inside the repository.
+On all platforms, the screenshot command uses Nuski's deterministic headless software renderer automatically without requiring a display server. If the host applies a local-socket sandbox, grant the command permission to create its isolated IPC socket while keeping its filesystem state inside the repository.
 
 GitHub Pages deploys `build/pages/` through `.github/workflows/pages.yml`. The site intentionally has no framework or remote runtime dependencies; only its release-download resolver calls the public GitHub Releases API.
 
@@ -66,11 +66,11 @@ Release packaging produces an install-friendly package and a portable archive fo
 | Windows | x64, arm64 | NSIS setup executable | ZIP |
 | macOS | x64, arm64 | DMG | ZIP |
 
-Platform deployment tools must run before creating these self-contained packages:
+Platform deployment steps prepare self-contained packages:
 
-- Linux: deploy Qt libraries/plugins and preserve executable rpaths.
-- Windows: run `windeployqt` for the GUI and agent.
-- macOS: run `macdeployqt`, then ad-hoc sign the complete app bundle. A future Developer ID release would also require Apple notarization.
+- Linux: `linuxdeploy` bundles native shared libraries (SQLite3, libcurl) and preserves executable rpaths.
+- Windows: stage SQLite3 and libcurl DLLs beside the executables before creating the ZIP and NSIS installer.
+- macOS: ad-hoc sign the complete app bundle (`codesign --force --deep --sign -`). A future Developer ID release would also require Apple notarization.
 
 The release workflow in `.github/workflows/release.yml` performs native builds for Linux x64 and arm64, Windows x64 and arm64, and macOS x64 and arm64. It publishes SHA-256 checksums and GitHub/Sigstore build-provenance attestations for all twelve packages. macOS application bundles use ad-hoc signing but are not notarized; Windows installers and Linux packages remain unsigned because the project does not require paid signing credentials.
 

@@ -87,10 +87,7 @@ const env = {
   CYBERSNAPPER_NODE: process.execPath,
   CYBERSNAPPER_WORKER_ENTRY: worker,
   CYBERSNAPPER_BROWSER_CACHE: path.join(runtimeRoot, 'browsers'),
-  QT_QPA_PLATFORM: process.env.QT_QPA_PLATFORM || 'offscreen',
   CYBERSNAPPER_UI_THEME: 'dark',
-  QT_STYLE_OVERRIDE: 'Fusion',
-  QT_SCALE_FACTOR: '1',
   TZ: 'UTC',
 };
 
@@ -229,4 +226,4 @@ try {
   }
 }
 
-if (agentErrors.trim() && !agentErrors.includes('QStandardPaths')) process.stderr.write(agentErrors);
+if (agentErrors.trim()) process.stderr.write(agentErrors);

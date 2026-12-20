@@ -12,9 +12,9 @@ trailers are fine.
 ## What CyberSnapper is
 
 A local-first, cross-platform website screenshot tool and portfolio mockup
-generator. The interface is native Qt Widgets; a private Playwright worker
-does the rendering and capturing. Everything runs locally — no accounts,
-uploads, or template services.
+generator. The interface is a native C++20 Nuski desktop application; a private
+Playwright worker does the rendering and capturing. Everything runs locally —
+no accounts, uploads, or template services.
 
 ## Architecture
 
@@ -22,14 +22,14 @@ Four processes, each with a narrow job:
 
 | Process | Responsibility | Persistent state |
 |---|---|---|
-| `CyberSnapper` (GUI) | Native Qt Widgets UI | Window/UI preferences only |
-| `cybersnapper-agent` | Single project owner, job queue, schedules, REST API, tray | QSettings and project SQLite databases |
+| `CyberSnapper` (GUI) | Native Nuski desktop UI | Window/UI preferences only (`ui.json`) |
+| `cybersnapper-agent` | Single project owner, job queue, schedules, REST API, tray | JSON settings (`agent.json`) and project SQLite databases |
 | `cybersnapper-cli` | Native automation CLI | None; talks to the agent |
 | `worker/dist/main.cjs` | One capture job using Playwright and Sharp | Artifacts inside the selected project |
 
-- GUI/CLI ↔ agent: versioned, length-prefixed JSON frames over `QLocalSocket`
-  (protocol v1, `Rpc.h`/`Rpc.cpp`, frames capped at 16 MiB). The OS user is
-  the IPC security boundary.
+- GUI/CLI ↔ agent: versioned, length-prefixed JSON frames over local IPC
+  (`AF_UNIX` on POSIX / Named Pipes on Windows; protocol v1, `Rpc.h`/`Rpc.cpp`,
+  frames capped at 16 MiB). The OS user is the IPC security boundary.
 - Agent ↔ worker: one worker process per active job, protocol-v2
   newline-delimited JSON. The agent assigns final event sequence numbers,
   applies state changes transactionally, then broadcasts events.
@@ -44,7 +44,7 @@ format.
 
 ## Repository layout
 
-- `native/` — C++20/Qt 6.8+ application: `src/core` (shared library),
+- `native/` — C++20/Nuski application: `src/core` (shared library),
   `src/gui`, `src/agent`, `src/cli`, plus `tests/` (CMake + ctest).
 - `worker/` — TypeScript Playwright worker (`src/`), bundled by esbuild to
   `dist/*.cjs`, with `test/*.test.cjs` run via `node --test`.
@@ -54,19 +54,21 @@ format.
 - `site/` — static marketing site, built with `scripts/build-site.mjs`, no
   framework or remote runtime dependencies.
 
-## Native (C++/Qt) conventions
+## Native (C++20/Nuski) conventions
 
 - Follow the existing style: `namespace CyberSnapper` with nested namespaces
-  (e.g. `CyberSnapper::Paths`), members prefixed `m_`, file-local constants
-  prefixed `k`, and `QStringLiteral` for string literals.
+  (e.g. `CyberSnapper::Paths`, `CyberSnapper::Gui`), members prefixed `m_`,
+  and file-local constants prefixed `k`.
 - Data structures live in `src/core/Models.h` as plain structs with
-  `toJson`/`fromJson` free functions; keep the JSON contract stable — it is
-  shared across GUI, CLI, and worker.
+  `toJson`/`fromJson` free functions over `nuski::core::JsonValue` (`JsonUtil.h`);
+  keep the JSON contract stable — it is shared across GUI, CLI, and worker.
 - The worker speaks protocol v2 (`worker/src/protocol.ts`); the native side
   mirrors those shapes in `Models.h`. When you change one side, keep the
   other in sync.
-- `cybersnapper_core` links Qt `Core`/`Network`/`Sql`; the GUI adds
-  `Widgets`/`Svg`. Register new core sources in `native/CMakeLists.txt`.
+- `cybersnapper_core` links `Nuski::core`, `SQLite3`, and `libcurl`;
+  `cybersnapper_gui` adds `Nuski::ui`, `Nuski::window`, `Nuski::gpu`,
+  `Nuski::canvas`, and `Nuski::agent`. Register new core sources in
+  `native/CMakeLists.txt` and GUI sources in `native/src/gui/gui.cmake`.
 - `cpp-httplib` is used for REST; if absent, CMake fetches the pinned
   v0.52.0 source — do not bump it casually.
 - Keep `package.json` and `CMakeLists.txt` versions in sync;

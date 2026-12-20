@@ -32,11 +32,6 @@ for executable in "$LINUXDEPLOY" "$APPIMAGETOOL"; do
 done
 [[ -f "$APPIMAGE_RUNTIME" ]] || { echo "AppImage runtime is missing: $APPIMAGE_RUNTIME" >&2; exit 1; }
 
-real_qmake=${QMAKE:-qmake6}
-real_qmake=$(command -v "$real_qmake" || true)
-[[ -n "$real_qmake" && -x "$real_qmake" ]] || { echo "Qt 6 qmake is required" >&2; exit 1; }
-"$real_qmake" -query QT_VERSION | grep -Eq '^6\.' || { echo "qmake must select Qt 6" >&2; exit 1; }
-
 mkdir -p "$build_dir" "$output_dir"
 build_dir=$(cd "$build_dir" && pwd)
 output_dir=$(cd "$output_dir" && pwd)
@@ -50,60 +45,16 @@ icon_file="$app_dir/usr/share/pixmaps/net.cyberbrand.CyberSnapper.png"
 desktop-file-validate "$desktop_file"
 [[ -s "$icon_file" ]] || { echo "Linux application icon is missing" >&2; exit 1; }
 
-qt_plugins=$("$real_qmake" -query QT_INSTALL_PLUGINS)
-release_plugins="$build_dir/release-qt-plugins"
-cmake -E remove_directory "$release_plugins"
-cmake -E copy_directory "$qt_plugins" "$release_plugins"
-
-# CyberSnapper only uses the SQLite driver. The MySQL, Mimer, ODBC, and
-# PostgreSQL drivers pull in server libraries the package does not ship and
-# that linuxdeploy cannot always resolve. Curate a private copy rather than
-# modifying the installed Qt SDK (which may be read-only or shared).
-rm -f "$release_plugins"/sqldrivers/libqsqlmysql.so \
-      "$release_plugins"/sqldrivers/libqsqlmimer.so \
-      "$release_plugins"/sqldrivers/libqsqlodbc.so \
-      "$release_plugins"/sqldrivers/libqsqlpsql.so
-
-script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-qmake="$script_dir/release-qmake-wrapper.sh"
-export CYBERSNAPPER_REAL_QMAKE="$real_qmake"
-export CYBERSNAPPER_RELEASE_PLUGINS="$release_plugins"
-
-wayland_plugins=()
-for plugin in libqwayland.so libqwayland-egl.so libqwayland-generic.so; do
-  [[ -f "$release_plugins/platforms/$plugin" ]] && wayland_plugins+=("$plugin")
-done
-[[ ${#wayland_plugins[@]} -gt 0 ]] || {
-  echo "Qt Wayland platform plugins are required" >&2
-  exit 1
-}
-[[ -f "$release_plugins/platforms/libqoffscreen.so" ]] || {
-  echo "Qt offscreen platform plugin is required for packaged GUI validation" >&2
-  exit 1
-}
-platform_plugins=(libqoffscreen.so "${wayland_plugins[@]}")
-extra_platform_plugins=$(IFS=';'; echo "${platform_plugins[*]}")
-
 export APPIMAGE_EXTRACT_AND_RUN=1
-export EXTRA_PLATFORM_PLUGINS="$extra_platform_plugins"
-export EXTRA_QT_MODULES=waylandcompositor
 export NO_STRIP=1
-export QMAKE="$qmake"
 
 "$LINUXDEPLOY" \
   --appdir "$app_dir" \
   --desktop-file "$desktop_file" \
   --icon-file "$icon_file" \
+  --executable "$app_dir/usr/bin/CyberSnapper" \
   --deploy-deps-only "$app_dir/usr/bin/cybersnapper-agent" \
-  --deploy-deps-only "$app_dir/usr/bin/cybersnapper-cli" \
-  --plugin qt
-
-# Qt 6 uses qt.conf and AppRun's normal library/plugin discovery. The hook in
-# the pinned plugin predates its Qt 6 fix and can override the platform theme.
-# Remove both the hook and the generated AppRun source line; leaving only one
-# of those changes makes every AppImage fail before CyberSnapper starts.
-rm -f "$app_dir/apprun-hooks/linuxdeploy-plugin-qt-hook.sh"
-sed -i '\|linuxdeploy-plugin-qt-hook\.sh|d' "$app_dir/AppRun"
+  --deploy-deps-only "$app_dir/usr/bin/cybersnapper-cli"
 
 required_files=(
   "$app_dir/usr/bin/CyberSnapper"
@@ -111,18 +62,9 @@ required_files=(
   "$app_dir/usr/bin/cybersnapper-cli"
   "$app_dir/usr/lib/cybersnapper/runtime/node"
   "$app_dir/usr/share/cybersnapper/worker/main.cjs"
-  "$app_dir/usr/plugins/platforms/libqxcb.so"
-  "$app_dir/usr/plugins/sqldrivers/libqsqlite.so"
 )
 for required in "${required_files[@]}"; do
   [[ -s "$required" ]] || { echo "packaged file is missing: $required" >&2; exit 1; }
-done
-
-for plugin_group in wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration; do
-  find "$app_dir/usr/plugins/$plugin_group" -type f -name '*.so' -print -quit | grep -q . || {
-    echo "linuxdeploy did not bundle Qt plugin group: $plugin_group" >&2
-    exit 1
-  }
 done
 
 browser=$(find "$app_dir/usr/share/cybersnapper/browsers" -type f \
@@ -156,16 +98,13 @@ chmod +x "$appimage"
 env -u APPIMAGE_EXTRACT_AND_RUN "$appimage" --appimage-offset | grep -Eq '^[0-9]+$'
 file "$appimage" | grep -Eq "$architecture_pattern"
 
-# Exercise AppRun and the bundled Qt platform plugin, not just the AppImage
-# header. A valid offset can still hide a launcher that fails before main().
+# Exercise AppRun and the headless Nuski renderer end-to-end inside the AppImage.
 appimage_smoke="$build_dir/appimage-smoke"
 cmake -E remove_directory "$appimage_smoke"
 mkdir -p "$appimage_smoke/runtime" "$appimage_smoke/config" \
          "$appimage_smoke/data" "$appimage_smoke/cache"
 chmod 700 "$appimage_smoke/runtime"
-env -u QT_PLUGIN_PATH -u QML2_IMPORT_PATH \
-  APPIMAGE_EXTRACT_AND_RUN=1 \
-  QT_QPA_PLATFORM=offscreen \
+APPIMAGE_EXTRACT_AND_RUN=1 \
   XDG_RUNTIME_DIR="$appimage_smoke/runtime" \
   XDG_CONFIG_HOME="$appimage_smoke/config" \
   XDG_DATA_HOME="$appimage_smoke/data" \
