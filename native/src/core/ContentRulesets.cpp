@@ -1,199 +1,237 @@
 #include "core/ContentRulesets.h"
 
 #include "core/Paths.h"
+#include "core/PlatformUtil.h"
 #include "core/ProjectStore.h"
 
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QRegularExpression>
-#include <QSaveFile>
+#include <nuski/core/fs.h>
+
+#include <algorithm>
+#include <string_view>
 
 namespace CyberSnapper {
 
 namespace {
 
-const QList<SubscriptionInfo> &catalog() {
-  static const QList<SubscriptionInfo> subscriptions{
-      {QStringLiteral("easylist-cookie"), QStringLiteral("EasyList Cookie"),
-       QStringLiteral("https://easylist-downloads.adblockplus.org/easylist_cookie.txt"),
-       QStringLiteral("CC BY-SA 3.0"), true},
-      {QStringLiteral("ublock-cookie"), QStringLiteral("uBlock Cookie Notices"),
-       QStringLiteral(
-           "https://ublockorigin.github.io/uAssets/filters/annoyances-cookies.txt"),
-       QStringLiteral("GPLv3"), true},
-      {QStringLiteral("easylist-ads"), QStringLiteral("EasyList"),
-       QStringLiteral("https://easylist.to/easylist/easylist.txt"),
-       QStringLiteral("CC BY-SA 3.0"), false},
-      {QStringLiteral("easyprivacy"), QStringLiteral("EasyPrivacy"),
-       QStringLiteral("https://easylist.to/easylist/easyprivacy.txt"),
-       QStringLiteral("CC BY-SA 3.0"), false},
-      {QStringLiteral("ublock-annoyances"), QStringLiteral("uBlock Annoyances"),
-       QStringLiteral(
-           "https://ublockorigin.github.io/uAssets/filters/annoyances.txt"),
-       QStringLiteral("GPLv3"), false},
+std::filesystem::path pathFromUtf8(std::string_view value) {
+#ifdef _WIN32
+  if (value.empty()) return {};
+  const auto *first = reinterpret_cast<const char8_t *>(value.data());
+  return std::filesystem::path(std::u8string_view(first, value.size()));
+#else
+  return std::filesystem::path(value);
+#endif
+}
+
+const std::vector<SubscriptionInfo> &catalog() {
+  static const std::vector<SubscriptionInfo> subscriptions{
+      {"easylist-cookie", "EasyList Cookie",
+       "https://easylist-downloads.adblockplus.org/easylist_cookie.txt", "CC BY-SA 3.0", true},
+      {"ublock-cookie", "uBlock Cookie Notices",
+       "https://ublockorigin.github.io/uAssets/filters/annoyances-cookies.txt", "GPLv3", true},
+      {"easylist-ads", "EasyList", "https://easylist.to/easylist/easylist.txt", "CC BY-SA 3.0", false},
+      {"easyprivacy", "EasyPrivacy", "https://easylist.to/easylist/easyprivacy.txt", "CC BY-SA 3.0", false},
+      {"ublock-annoyances", "uBlock Annoyances",
+       "https://ublockorigin.github.io/uAssets/filters/annoyances.txt", "GPLv3", false},
   };
   return subscriptions;
 }
 
-QString sha256Hex(const QByteArray &bytes) {
-  return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+struct Utf8Sequence {
+  std::size_t bytes = 1;
+  bool valid = false;
+};
+
+Utf8Sequence utf8Sequence(std::string_view text, std::size_t pos) {
+  const auto lead = static_cast<unsigned char>(text[pos]);
+  if (lead < 0x80) return {1, true};
+  std::size_t size = 0;
+  std::uint32_t value = 0;
+  std::uint32_t minimum = 0;
+  if (lead >= 0xc2 && lead <= 0xdf) {
+    size = 2;
+    value = lead & 0x1f;
+    minimum = 0x80;
+  } else if (lead >= 0xe0 && lead <= 0xef) {
+    size = 3;
+    value = lead & 0x0f;
+    minimum = 0x800;
+  } else if (lead >= 0xf0 && lead <= 0xf4) {
+    size = 4;
+    value = lead & 0x07;
+    minimum = 0x10000;
+  } else {
+    return {};
+  }
+  if (pos + size > text.size()) return {};
+  for (std::size_t i = 1; i < size; ++i) {
+    const auto continuation = static_cast<unsigned char>(text[pos + i]);
+    if ((continuation & 0xc0) != 0x80) return {};
+    value = (value << 6) | (continuation & 0x3f);
+  }
+  if (value < minimum || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return {};
+  return {size, true};
 }
 
-QStringList splitLines(const QString &text) {
-  QStringList lines;
-  for (const QString &line : text.split(QLatin1Char('\n'))) {
-    const QString trimmed = line.trimmed();
-    if (!trimmed.isEmpty()) lines.append(trimmed);
+std::string sanitizeUtf8(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t pos = 0; pos < text.size();) {
+    const Utf8Sequence sequence = utf8Sequence(text, pos);
+    if (sequence.valid) out.append(text.substr(pos, sequence.bytes));
+    else out += "\xef\xbf\xbd";
+    pos += sequence.bytes;
+  }
+  return out;
+}
+
+std::string sha256Hex(std::string_view bytes) { return nuski::core::sha256(bytes); }
+
+std::vector<std::string> splitRuleLines(std::string_view text) {
+  std::vector<std::string> lines;
+  for (std::string &line : Platform::splitLines(text)) {
+    const std::string trimmed = Platform::trim(line);
+    if (!trimmed.empty()) lines.push_back(trimmed);
   }
   return lines;
 }
 
 struct CollectedRules {
-  QStringList lines;
-  QJsonArray actions;
-  QJsonObject sources;
-  QStringList warnings;
+  std::vector<std::string> lines;
+  JsonArr actions;
+  JsonObj sources;
+  std::vector<std::string> warnings;
 };
 
-CollectedRules collectSubscriptionRules(const QStringList &subscriptionIds) {
+CollectedRules collectSubscriptionRules(const std::vector<std::string> &subscriptionIds) {
   CollectedRules collected;
-  for (const QString &id : subscriptionIds) {
+  for (const std::string &id : subscriptionIds) {
     const SubscriptionInfo *info = nullptr;
-    for (const auto &candidate : catalog()) {
+    for (const SubscriptionInfo &candidate : catalog()) {
       if (candidate.id == id) info = &candidate;
     }
     if (!info) {
-      collected.warnings.append(QStringLiteral("Unknown subscription '%1' was skipped").arg(id));
+      collected.warnings.push_back("Unknown subscription '" + id + "' was skipped");
       continue;
     }
-    QFile list(ContentRulesets::cachedListPath(id));
-    if (!list.open(QIODevice::ReadOnly | QIODevice::Text)) {
-      collected.warnings.append(
-          QStringLiteral("Subscription '%1' has not been downloaded yet; its rules are not "
-                         "included in this capture")
-              .arg(info->name));
+    const std::optional<std::string> bytes =
+        Platform::readFileBytes(pathFromUtf8(ContentRulesets::cachedListPath(id)));
+    if (!bytes) {
+      collected.warnings.push_back("Subscription '" + info->name +
+                                   "' has not been downloaded yet; its rules are not included in this capture");
       continue;
     }
-    const QByteArray bytes = list.readAll();
-    if (bytes.size() > 10 * 1024 * 1024) {
-      collected.warnings.append(
-          QStringLiteral("Cached list for '%1' exceeded the 10 MiB limit and was skipped")
-              .arg(info->name));
+    if (bytes->size() > 10 * 1024 * 1024) {
+      collected.warnings.push_back("Cached list for '" + info->name +
+                                   "' exceeded the 10 MiB limit and was skipped");
       continue;
     }
-    collected.lines.append(splitLines(QString::fromUtf8(bytes)));
-    collected.sources.insert(id, QJsonObject{{"name", info->name},
-                                             {"digest", sha256Hex(bytes)},
-                                             {"license", info->license},
-                                             {"sourceUrl", info->sourceUrl}});
+    const std::vector<std::string> lines = splitRuleLines(sanitizeUtf8(*bytes));
+    collected.lines.insert(collected.lines.end(), lines.begin(), lines.end());
+    collected.sources[id] = JsonObj{{"name", info->name},
+                                    {"digest", sha256Hex(*bytes)},
+                                    {"license", info->license},
+                                    {"sourceUrl", info->sourceUrl}};
   }
   return collected;
 }
 
+bool validSubscriptionId(const std::string &id) {
+  return !id.empty() && std::all_of(id.begin(), id.end(), [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+  });
+}
+
 } // namespace
 
-const QList<SubscriptionInfo> &subscriptionCatalog() { return catalog(); }
+const std::vector<SubscriptionInfo> &subscriptionCatalog() { return catalog(); }
 
 namespace ContentRulesets {
 
-QString cacheDirectory() { return QDir(Paths::cacheDir()).filePath(QStringLiteral("rulesets")); }
-
-QString cachedListPath(const QString &subscriptionId) {
-  // Subscription ids are fixed catalog identifiers; reject anything unexpected
-  // rather than trusting a path component.
-  static const QRegularExpression validId{QStringLiteral("^[a-z0-9\\-]+$")};
-  if (!validId.match(subscriptionId).hasMatch()) return {};
-  return QDir(cacheDirectory()).filePath(subscriptionId + QStringLiteral(".txt"));
+std::string cacheDirectory() {
+  return Platform::toGenericUtf8(pathFromUtf8(Paths::cacheDir()) / "rulesets");
 }
 
-RulesetReferenceInfo buildSnapshot(ProjectStore *store, const CaptureProfile &profile,
-                                   QString *error) {
+std::string cachedListPath(const std::string &subscriptionId) {
+  // Subscription ids are fixed catalog identifiers; reject anything unexpected
+  // rather than trusting a path component.
+  if (!validSubscriptionId(subscriptionId)) return {};
+  return Platform::toGenericUtf8(pathFromUtf8(cacheDirectory()) / (subscriptionId + ".txt"));
+}
+
+RulesetReferenceInfo buildSnapshot(ProjectStore *store, const CaptureProfile &profile, std::string *error) {
   RulesetReferenceInfo reference;
+  if (error) error->clear();
   if (!profile.contentBlocking.enabled) return reference;
 
   CollectedRules collected = collectSubscriptionRules(profile.contentBlocking.subscriptionIds);
 
   // Custom rulesets live in the project database and travel with the project.
-  for (const QString &id : profile.contentBlocking.customRulesetIds) {
-    const QJsonObject ruleset = store ? store->contentRuleset(id) : QJsonObject{};
-    if (ruleset.isEmpty()) {
-      collected.warnings.append(
-          QStringLiteral("Custom ruleset '%1' was not found and was skipped").arg(id));
+  for (const std::string &id : profile.contentBlocking.customRulesetIds) {
+    const JsonObj ruleset = store ? store->contentRuleset(id) : JsonObj{};
+    if (ruleset.empty()) {
+      collected.warnings.push_back("Custom ruleset '" + id + "' was not found and was skipped");
       continue;
     }
-    const QString name = ruleset.value("name").toString();
-    const QString rulesText = ruleset.value("rulesText").toString();
-    collected.lines.append(splitLines(rulesText));
-    const QJsonArray actions = ruleset.value("actions").toArray();
-    for (const auto &action : actions) {
-      if (action.isObject()) collected.actions.append(action.toObject());
+    const std::string name = jsonStr(ruleset, "name");
+    const std::string rulesText = jsonStr(ruleset, "rulesText");
+    const std::vector<std::string> lines = splitRuleLines(rulesText);
+    collected.lines.insert(collected.lines.end(), lines.begin(), lines.end());
+    const JsonArr actions = jsonArr(ruleset, "actions");
+    for (const Json &action : actions) {
+      if (const auto *object = action.getIf<JsonObj>()) collected.actions.emplace_back(*object);
     }
     if (collected.actions.size() < actions.size()) {
-      collected.warnings.append(
-          QStringLiteral("Custom ruleset '%1' contained malformed actions that were skipped")
-              .arg(name));
+      collected.warnings.push_back("Custom ruleset '" + name +
+                                   "' contained malformed actions that were skipped");
     }
-    collected.sources.insert(id, QJsonObject{{"name", name},
-                                             {"kind", ruleset.value("kind").toString()},
-                                             {"digest", sha256Hex(rulesText.toUtf8())}});
+    collected.sources[id] = JsonObj{{"name", name},
+                                    {"kind", jsonStr(ruleset, "kind")},
+                                    {"digest", sha256Hex(rulesText)}};
   }
 
-  qsizetype totalBytes = 0;
-  for (const QString &line : collected.lines) totalBytes += line.toUtf8().size() + 1;
+  std::size_t totalBytes = 0;
+  for (const std::string &line : collected.lines) totalBytes += line.size() + 1;
   if (totalBytes > 32 * 1024 * 1024) {
-    collected.warnings.append(
-        QStringLiteral("Combined filter text exceeded the 32 MiB limit; content blocking is "
-                       "limited to built-in consent handling for this capture"));
+    collected.warnings.push_back(
+        "Combined filter text exceeded the 32 MiB limit; content blocking is limited to built-in consent "
+        "handling for this capture");
     collected.lines.clear();
-    collected.actions = {};
-    collected.sources = {};
+    collected.actions.clear();
+    collected.sources.clear();
   }
 
-  QJsonObject payloadObject;
-  payloadObject.insert("subscriptions", collected.sources);
-  QJsonArray rulesJson;
-  for (const QString &line : collected.lines) rulesJson.append(line);
-  payloadObject.insert("rulesText", rulesJson);
-  payloadObject.insert("actions", collected.actions);
-  QString payload =
-      QString::fromUtf8(QJsonDocument(payloadObject).toJson(QJsonDocument::Compact));
-  if (payload.toUtf8().size() > 32 * 1024 * 1024) {
-    collected.warnings.append(
-        QStringLiteral("Encoded filter snapshot exceeded the 32 MiB limit; content blocking is "
-                       "limited to built-in consent handling for this capture"));
+  JsonObj payloadObject;
+  payloadObject["subscriptions"] = collected.sources;
+  JsonArr rulesJson;
+  rulesJson.reserve(collected.lines.size());
+  for (const std::string &line : collected.lines) rulesJson.emplace_back(line);
+  payloadObject["rulesText"] = rulesJson;
+  payloadObject["actions"] = collected.actions;
+  std::string payload = jsonCompact(payloadObject);
+  if (payload.size() > 32 * 1024 * 1024) {
+    collected.warnings.push_back(
+        "Encoded filter snapshot exceeded the 32 MiB limit; content blocking is limited to built-in consent "
+        "handling for this capture");
     collected.lines.clear();
-    collected.actions = {};
-    collected.sources = {};
-    payloadObject.insert("subscriptions", collected.sources);
-    payloadObject.insert("rulesText", QJsonArray{});
-    payloadObject.insert("actions", collected.actions);
-    payload = QString::fromUtf8(QJsonDocument(payloadObject).toJson(QJsonDocument::Compact));
+    collected.actions.clear();
+    collected.sources.clear();
+    payloadObject["subscriptions"] = collected.sources;
+    payloadObject["rulesText"] = JsonArr{};
+    payloadObject["actions"] = collected.actions;
+    payload = jsonCompact(payloadObject);
   }
 
-  const QString digest = sha256Hex(payload.toUtf8());
-  const QString relativePath = QStringLiteral(".cybersnapper/rulesets/%1.json").arg(digest);
-  const QString projectRoot = store ? store->root() : QString{};
-  if (projectRoot.isEmpty()) {
+  const std::string digest = sha256Hex(payload);
+  const std::string relativePath = ".cybersnapper/rulesets/" + digest + ".json";
+  const std::string projectRoot = store ? store->root() : std::string{};
+  if (projectRoot.empty()) {
     if (error) *error = "A writable project is required";
     return reference;
   }
-  QSaveFile file(QDir(projectRoot).filePath(relativePath));
-  if (!file.open(QIODevice::WriteOnly)) {
-    if (error) *error = file.errorString();
-    return reference;
-  }
-  const QJsonObject envelope{{"format", 1}, {"digest", digest}, {"createdAt", utcNow()},
-                             {"payload", payload}};
-  file.write(QJsonDocument(envelope).toJson(QJsonDocument::Compact));
-  if (!file.commit()) {
-    if (error) *error = file.errorString();
-    return reference;
-  }
+  const std::filesystem::path destination = pathFromUtf8(projectRoot) / relativePath;
+  const JsonObj envelope{{"format", 1}, {"digest", digest}, {"createdAt", utcNow()}, {"payload", payload}};
+  if (!Platform::writeFileAtomic(destination, jsonCompact(envelope), error)) return reference;
 
   reference.enabled = true;
   reference.digest = digest;
