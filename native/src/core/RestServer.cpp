@@ -1,161 +1,265 @@
 #include "core/RestServer.h"
 
-#include <QCryptographicHash>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QMetaObject>
-#include <QStringList>
+#include "core/PlatformUtil.h"
+
+#include <nuski/core/fs.h>
+
 #include <httplib.h>
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <chrono>
+#include <cstddef>
+#include <filesystem>
+#include <optional>
+#include <system_error>
 
 namespace CyberSnapper {
 
 namespace {
 
-std::string jsonBytes(const QJsonValue &value) {
-  if (value.isArray()) return QJsonDocument(value.toArray()).toJson(QJsonDocument::Compact).toStdString();
-  return QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact).toStdString();
-}
+constexpr std::size_t kMaximumBodyBytes = 1024 * 1024;
+constexpr std::size_t kMaximumBufferedEvents = 10000;
+constexpr std::size_t kMaximumTerminalStreams = 64;
 
-QJsonObject parseBody(const httplib::Request &request, QString *error) {
-  if (request.body.size() > 1024 * 1024) {
+std::optional<JsonObj> parseBody(const httplib::Request &request, std::string *error) {
+  if (request.body.size() > kMaximumBodyBytes) {
     if (error) *error = "Request body exceeds 1 MiB";
-    return {};
+    return std::nullopt;
   }
-  QJsonParseError parseError;
-  const auto document = QJsonDocument::fromJson(QByteArray::fromStdString(request.body), &parseError);
-  if (!document.isObject()) {
-    if (error) *error = "Invalid JSON: " + parseError.errorString();
-    return {};
+  std::string parseError;
+  std::optional<JsonObj> object = jsonParseObj(request.body, &parseError);
+  if (!object) {
+    if (error) *error = "Invalid JSON: " + parseError;
+    return std::nullopt;
   }
-  return document.object();
+  return object;
 }
 
-void sendJson(httplib::Response &response, int status, const QJsonValue &value) {
+void sendJson(httplib::Response &response, int status, const Json &value) {
   response.status = status;
   response.set_header("Cache-Control", "no-store");
-  response.set_content(jsonBytes(value), "application/json; charset=utf-8");
+  response.set_content(jsonCompact(value), "application/json; charset=utf-8");
 }
 
-void sendError(httplib::Response &response, int status, const QString &code, const QString &message) {
-  sendJson(response, status, QJsonObject{{"error", QJsonObject{{"code", code}, {"message", message}}}});
+void sendError(httplib::Response &response, int status, const std::string &code,
+               const std::string &message) {
+  JsonObj error;
+  error["code"] = code;
+  error["message"] = message;
+  JsonObj body;
+  body["error"] = std::move(error);
+  sendJson(response, status, Json(std::move(body)));
 }
 
-bool isTerminal(const QString &type) {
-  return QStringList{"job_succeeded", "job_partial", "job_failed", "job_cancelled", "job_interrupted"}.contains(type);
+bool isTerminal(const std::string &type) {
+  return type == "job_succeeded" || type == "job_partial" || type == "job_failed"
+      || type == "job_cancelled" || type == "job_interrupted";
+}
+
+std::int64_t sequenceOf(const JsonObj &event) { return jsonInt64(event, "sequence", -1); }
+
+bool insertSequenced(std::deque<JsonObj> &events, JsonObj event) {
+  const std::int64_t sequence = sequenceOf(event);
+  if (sequence < 0) return false;
+  auto position = events.begin();
+  while (position != events.end() && sequenceOf(*position) < sequence) ++position;
+  if (position != events.end() && sequenceOf(*position) == sequence) return false;
+  events.insert(position, std::move(event));
+  return true;
+}
+
+void trimBufferedEvents(std::deque<JsonObj> &events) {
+  if (events.size() > kMaximumBufferedEvents) {
+    events.erase(events.begin(), events.begin() + static_cast<std::ptrdiff_t>(events.size() - kMaximumBufferedEvents));
+  }
+}
+
+std::string matchText(const httplib::Request &request, std::size_t index) {
+  return request.matches[index].str();
+}
+
+int parseStrictInt(std::string_view text) {
+  const std::string trimmed = Platform::trim(text);
+  if (trimmed.empty()) return 0;
+  const char *begin = trimmed.data();
+  const char *end = begin + trimmed.size();
+  if (*begin == '+' && begin + 1 < end && std::isdigit(static_cast<unsigned char>(begin[1]))) {
+    ++begin;
+  }
+  int value = 0;
+  const auto [ptr, ec] = std::from_chars(begin, end, value);
+  if (ec != std::errc{} || ptr != end) return 0;
+  return value;
+}
+
+std::int64_t parseLastEventId(const std::string &text) {
+  if (text.empty()) return -1;
+  try {
+    std::size_t consumed = 0;
+    const long long value = std::stoll(text, &consumed);
+    if (consumed != text.size() || value < 0) return -1;
+    return static_cast<std::int64_t>(value);
+  } catch (...) {
+    return -1;
+  }
 }
 
 } // namespace
 
-RestServer::RestServer(QObject *parent) : QObject(parent) {}
+RestServer::RestServer() { m_stopping.store(true, std::memory_order_relaxed); }
 
-RestServer::~RestServer() { stop(); }
+RestServer::~RestServer() {
+  stop();
+  detachLifetime();
+}
 
-bool RestServer::start(quint16 portValue, const QByteArray &tokenHash, Handler handler, QString *error) {
+bool RestServer::start(std::uint16_t portValue, const std::string &tokenHashHex, Handler handler,
+                       std::string *error) {
   stop();
   m_handler = std::move(handler);
-  m_stopping = false;
-  m_tokenHash = tokenHash;
+  m_tokenHashHex = tokenHashHex;
   m_server = std::make_unique<httplib::Server>();
-  m_server->set_payload_max_length(1024 * 1024);
+  m_server->set_payload_max_length(kMaximumBodyBytes);
   m_server->set_read_timeout(10, 0);
   m_server->set_write_timeout(30, 0);
   m_server->set_keep_alive_timeout(5);
   configureRoutes();
   if (!m_server->bind_to_port("127.0.0.1", portValue)) {
-    if (error) *error = QStringLiteral("Could not bind REST API to 127.0.0.1:%1").arg(portValue);
+    if (error) *error = "Could not bind REST API to 127.0.0.1:" + std::to_string(portValue);
     m_server.reset();
     return false;
   }
-  // cpp-httplib's bind_to_port returns success, not the selected port. The
-  // server binds the explicit port above, so preserve that value for API
-  // status responses and clients instead of reporting boolean true as port 1.
   m_port = portValue;
+  m_stopping.store(false, std::memory_order_release);
   m_thread = std::thread([this] {
-    if (!m_server->listen_after_bind() && !m_stopping) emit serverError("REST API server stopped unexpectedly");
+    if (!m_server->listen_after_bind() && !m_stopping.load(std::memory_order_acquire)) {
+      serverError.emit("REST API server stopped unexpectedly");
+    }
   });
   return true;
 }
 
 void RestServer::stop() {
-  m_stopping = true;
-  if (m_server) m_server->stop();
   {
-    std::lock_guard lock(m_streamsMutex);
+    std::lock_guard streamsLock(m_streamsMutex);
+    m_stopping.store(true, std::memory_order_release);
     for (auto &[_, stream] : m_streams) {
-      std::lock_guard streamLock(stream->mutex);
-      stream->terminal = true;
+      {
+        std::lock_guard streamLock(stream->mutex);
+        stream->closed = true;
+        stream->terminal = true;
+      }
       stream->changed.notify_all();
     }
   }
+  if (m_server) m_server->stop();
   if (m_thread.joinable()) m_thread.join();
   m_server.reset();
   m_port = 0;
-  std::lock_guard lock(m_streamsMutex);
+  std::lock_guard streamsLock(m_streamsMutex);
   m_streams.clear();
 }
 
 bool RestServer::isRunning() const { return m_server && m_port != 0; }
-quint16 RestServer::port() const { return m_port; }
 
-std::shared_ptr<RestServer::EventStream> RestServer::streamFor(const QString &jobId) {
+std::uint16_t RestServer::port() const { return m_port; }
+
+std::shared_ptr<RestServer::EventStream> RestServer::streamFor(const std::string &jobId) {
   std::lock_guard lock(m_streamsMutex);
-  const std::string key = jobId.toStdString();
-  auto it = m_streams.find(key);
+  const auto it = m_streams.find(jobId);
   if (it != m_streams.end()) return it->second;
   auto stream = std::make_shared<EventStream>();
-  m_streams.emplace(key, stream);
+  if (m_stopping.load(std::memory_order_acquire)) {
+    stream->closed = true;
+    stream->terminal = true;
+    return stream;
+  }
+  m_streams.emplace(jobId, stream);
   return stream;
 }
 
-void RestServer::publishEvent(const QJsonObject &event) {
-  const QString jobId = event.value("jobId").toString();
-  if (jobId.isEmpty()) return;
-  auto stream = streamFor(jobId);
-  {
-    std::lock_guard lock(stream->mutex);
-    stream->events.push_back(event);
-    if (stream->events.size() > 10000) stream->events.erase(stream->events.begin(), stream->events.begin() + 1000);
-    if (isTerminal(event.value("type").toString())) stream->terminal = true;
+void RestServer::evictTerminalStreamsLocked() {
+  std::size_t terminalCount = 0;
+  for (const auto &[_, stream] : m_streams) {
+    if (stream->terminalOrder != 0) ++terminalCount;
   }
-  stream->changed.notify_all();
+  while (terminalCount > kMaximumTerminalStreams) {
+    auto oldest = m_streams.end();
+    for (auto it = m_streams.begin(); it != m_streams.end(); ++it) {
+      if (it->second->terminalOrder == 0) continue;
+      if (oldest == m_streams.end() || it->second->terminalOrder < oldest->second->terminalOrder) oldest = it;
+    }
+    if (oldest == m_streams.end()) break;
+    m_streams.erase(oldest);
+    --terminalCount;
+  }
+}
+
+void RestServer::publishEvent(const JsonObj &event) {
+  if (m_stopping.load(std::memory_order_acquire)) return;
+  if (sequenceOf(event) < 0) return;
+  const std::string jobId = jsonStr(event, "jobId");
+  if (jobId.empty()) return;
+  auto stream = streamFor(jobId);
+  bool inserted = false;
+  {
+    std::lock_guard streamsLock(m_streamsMutex);
+    if (m_stopping.load(std::memory_order_acquire)) return;
+    std::lock_guard streamLock(stream->mutex);
+    if (!stream->closed && insertSequenced(stream->events, event)) {
+      inserted = true;
+      trimBufferedEvents(stream->events);
+      if (!stream->terminal && isTerminal(jsonStr(event, "type"))) {
+        stream->terminal = true;
+        stream->terminalOrder = ++m_terminalCounter;
+        evictTerminalStreamsLocked();
+      }
+    }
+  }
+  if (inserted) stream->changed.notify_all();
 }
 
 void RestServer::configureRoutes() {
   auto authorized = [this](const httplib::Request &request) {
     const std::string header = request.get_header_value("Authorization");
     constexpr std::string_view prefix = "Bearer ";
-    if (!header.starts_with(prefix)) return false;
-    const QByteArray supplied = QByteArray::fromStdString(header.substr(prefix.size()));
-    const QByteArray candidate = QCryptographicHash::hash(supplied, QCryptographicHash::Sha256).toHex();
-    if (candidate.size() != m_tokenHash.size()) return false;
-    uchar difference = 0;
-    for (qsizetype index = 0; index < candidate.size(); ++index) {
-      difference |= uchar(candidate.at(index)) ^ uchar(m_tokenHash.at(index));
-    }
-    return difference == 0;
+    if (header.size() < prefix.size() || header.compare(0, prefix.size(), prefix) != 0) return false;
+    const std::string supplied = header.substr(prefix.size());
+    const std::string candidate = nuski::core::sha256(supplied);
+    return Platform::constantTimeEqual(candidate, m_tokenHashHex);
   };
-  auto invoke = [this](const QString &method, const QJsonObject &params) {
-    return m_handler ? m_handler(method, params) : QJsonObject{{"_error", QJsonObject{{"code", "unavailable"}, {"message", "Agent unavailable"}}}};
+  auto invoke = [this](const std::string &method, const JsonObj &params) {
+    if (m_handler) return m_handler(method, params);
+    JsonObj error;
+    error["code"] = "unavailable";
+    error["message"] = "Agent unavailable";
+    JsonObj result;
+    result["_error"] = std::move(error);
+    return result;
   };
   auto requireAuth = [authorized](const httplib::Request &request, httplib::Response &response) {
     if (authorized(request)) return true;
     sendError(response, 401, "unauthorized", "Use Authorization: Bearer <token>");
     return false;
   };
-  auto resultResponse = [](httplib::Response &response, const QJsonObject &result, int successStatus = 200) {
-    if (result.contains("_error")) {
-      const auto error = result.value("_error").toObject();
-      sendError(response, error.value("status").toInt(400), error.value("code").toString("request_failed"),
-                error.value("message").toString("Request failed"));
+  auto resultResponse = [](httplib::Response &response, const JsonObj &result, int successStatus = 200) {
+    if (jsonHas(result, "_error")) {
+      const JsonObj error = jsonObj(result, "_error");
+      sendError(response, jsonInt(error, "status", 400), jsonStr(error, "code", "request_failed"),
+                jsonStr(error, "message", "Request failed"));
     } else {
-      sendJson(response, successStatus, result);
+      sendJson(response, successStatus, Json(result));
     }
   };
 
   m_server->Get("/api/v1/health", [](const httplib::Request &, httplib::Response &response) {
-    sendJson(response, 200, QJsonObject{{"ok", true}, {"version", CYBERSNAPPER_VERSION}, {"apiVersion", 1}});
+    JsonObj body;
+    body["ok"] = true;
+    body["version"] = CYBERSNAPPER_VERSION;
+    body["apiVersion"] = 1;
+    sendJson(response, 200, Json(std::move(body)));
   });
   m_server->Get("/api/v1/projects", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
@@ -163,37 +267,37 @@ void RestServer::configureRoutes() {
   });
   m_server->Post("/api/v1/projects", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError;
+    std::string parseError;
     const auto body = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    resultResponse(response, invoke("project.create", body), 201);
+    if (!body) return sendError(response, 400, "invalid_json", parseError);
+    resultResponse(response, invoke("project.create", *body), 201);
   });
   m_server->Post("/api/v1/projects/open", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError; const auto body = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    resultResponse(response, invoke("project.open", body));
+    std::string parseError;
+    const auto body = parseBody(request, &parseError);
+    if (!body) return sendError(response, 400, "invalid_json", parseError);
+    resultResponse(response, invoke("project.open", *body));
   });
   m_server->Get(R"(/api/v1/projects/([0-9A-Za-z-]+)/profiles)",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("profile.list", {{"projectId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("profile.list", {{"projectId", matchText(request, 1)}}));
   });
   m_server->Put(R"(/api/v1/projects/([0-9A-Za-z-]+)/profiles/([0-9A-Za-z-]+))",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError;
-    QJsonObject profile = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    profile.insert("id", QString::fromStdString(request.matches[2]));
-    resultResponse(response, invoke("profile.save", {{"projectId", QString::fromStdString(request.matches[1])},
-                                                       {"profile", profile}}));
+    std::string parseError;
+    auto profile = parseBody(request, &parseError);
+    if (!profile) return sendError(response, 400, "invalid_json", parseError);
+    (*profile)["id"] = matchText(request, 2);
+    resultResponse(response, invoke("profile.save", {{"projectId", matchText(request, 1)}, {"profile", *profile}}));
   });
   m_server->Delete(R"(/api/v1/projects/([0-9A-Za-z-]+)/profiles/([0-9A-Za-z-]+))",
                    [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("profile.remove", {{"projectId", QString::fromStdString(request.matches[1])},
-                                                          {"profileId", QString::fromStdString(request.matches[2])}}));
+    resultResponse(response, invoke("profile.remove", {{"projectId", matchText(request, 1)},
+                                                          {"profileId", matchText(request, 2)}}));
   });
   m_server->Get("/api/v1/content-blocking/catalog",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
@@ -208,214 +312,243 @@ void RestServer::configureRoutes() {
   m_server->Post(R"(/api/v1/content-blocking/subscriptions/([0-9a-z-]+)/refresh)",
                  [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response,
-                   invoke("contentBlocking.refresh",
-                          {{"subscriptionId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("contentBlocking.refresh", {{"subscriptionId", matchText(request, 1)}}));
   });
   m_server->Get(R"(/api/v1/projects/([0-9A-Za-z-]+)/content-rulesets)",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("contentRuleset.list", {{"projectId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("contentRuleset.list", {{"projectId", matchText(request, 1)}}));
   });
   m_server->Put(R"(/api/v1/projects/([0-9A-Za-z-]+)/content-rulesets/([0-9A-Za-z-]+))",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError; QJsonObject ruleset = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    ruleset.insert("id", QString::fromStdString(request.matches[2]));
-    resultResponse(response, invoke("contentRuleset.save", {{"projectId", QString::fromStdString(request.matches[1])},
-                                                               {"ruleset", ruleset}}));
+    std::string parseError;
+    auto ruleset = parseBody(request, &parseError);
+    if (!ruleset) return sendError(response, 400, "invalid_json", parseError);
+    (*ruleset)["id"] = matchText(request, 2);
+    resultResponse(response, invoke("contentRuleset.save", {{"projectId", matchText(request, 1)},
+                                                               {"ruleset", *ruleset}}));
   });
   m_server->Delete(R"(/api/v1/projects/([0-9A-Za-z-]+)/content-rulesets/([0-9A-Za-z-]+))",
                    [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("contentRuleset.remove", {{"projectId", QString::fromStdString(request.matches[1])},
-                                                                 {"id", QString::fromStdString(request.matches[2])}}));
+    resultResponse(response, invoke("contentRuleset.remove", {{"projectId", matchText(request, 1)},
+                                                                 {"id", matchText(request, 2)}}));
   });
   m_server->Patch(R"(/api/v1/projects/([0-9A-Za-z-]+)/settings)",
                   [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError; QJsonObject body = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    body.insert("projectId", QString::fromStdString(request.matches[1]));
-    resultResponse(response, invoke("project.settings.set", body));
+    std::string parseError;
+    auto body = parseBody(request, &parseError);
+    if (!body) return sendError(response, 400, "invalid_json", parseError);
+    (*body)["projectId"] = matchText(request, 1);
+    resultResponse(response, invoke("project.settings.set", *body));
   });
   m_server->Get(R"(/api/v1/projects/([0-9A-Za-z-]+)/dashboard)",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("dashboard.get", {{"projectId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("dashboard.get", {{"projectId", matchText(request, 1)}}));
   });
   m_server->Get(R"(/api/v1/projects/([0-9A-Za-z-]+)/target-sets)",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("targetSet.list", {{"projectId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("targetSet.list", {{"projectId", matchText(request, 1)}}));
   });
   m_server->Get(R"(/api/v1/projects/([0-9A-Za-z-]+)/target-sets/([0-9A-Za-z-]+))",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("targetSet.get", {{"projectId", QString::fromStdString(request.matches[1])},
-                                                        {"targetSetId", QString::fromStdString(request.matches[2])}}));
+    resultResponse(response, invoke("targetSet.get", {{"projectId", matchText(request, 1)},
+                                                        {"targetSetId", matchText(request, 2)}}));
   });
   m_server->Put(R"(/api/v1/projects/([0-9A-Za-z-]+)/target-sets/([0-9A-Za-z-]+))",
                 [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError; QJsonObject targetSet = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    targetSet.insert("id", QString::fromStdString(request.matches[2]));
-    resultResponse(response, invoke("targetSet.save", {{"projectId", QString::fromStdString(request.matches[1])},
-                                                         {"targetSet", targetSet}}));
+    std::string parseError;
+    auto targetSet = parseBody(request, &parseError);
+    if (!targetSet) return sendError(response, 400, "invalid_json", parseError);
+    (*targetSet)["id"] = matchText(request, 2);
+    resultResponse(response, invoke("targetSet.save", {{"projectId", matchText(request, 1)},
+                                                         {"targetSet", *targetSet}}));
   });
   m_server->Delete(R"(/api/v1/projects/([0-9A-Za-z-]+)/target-sets/([0-9A-Za-z-]+))",
                    [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("targetSet.remove", {{"projectId", QString::fromStdString(request.matches[1])},
-                                                           {"targetSetId", QString::fromStdString(request.matches[2])}}));
+    resultResponse(response, invoke("targetSet.remove", {{"projectId", matchText(request, 1)},
+                                                           {"targetSetId", matchText(request, 2)}}));
   });
   m_server->Patch(R"(/api/v1/projects/([0-9A-Za-z-]+)/comparisons/([0-9A-Za-z-]+)/review)",
                   [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError; QJsonObject body = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    body.insert("projectId", QString::fromStdString(request.matches[1]));
-    body.insert("comparisonId", QString::fromStdString(request.matches[2]));
-    resultResponse(response, invoke("comparison.review.set", body));
+    std::string parseError;
+    auto body = parseBody(request, &parseError);
+    if (!body) return sendError(response, 400, "invalid_json", parseError);
+    (*body)["projectId"] = matchText(request, 1);
+    (*body)["comparisonId"] = matchText(request, 2);
+    resultResponse(response, invoke("comparison.review.set", *body));
   });
   m_server->Post(R"(/api/v1/projects/([0-9A-Za-z-]+)/comparisons/review-batch)",
                  [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError; QJsonObject body = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    body.insert("projectId", QString::fromStdString(request.matches[1]));
-    resultResponse(response, invoke("comparison.review.batch", body));
+    std::string parseError;
+    auto body = parseBody(request, &parseError);
+    if (!body) return sendError(response, 400, "invalid_json", parseError);
+    (*body)["projectId"] = matchText(request, 1);
+    resultResponse(response, invoke("comparison.review.batch", *body));
   });
   m_server->Post("/api/v1/jobs", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError;
+    std::string parseError;
     const auto body = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    resultResponse(response, invoke("job.submit", body), 202);
+    if (!body) return sendError(response, 400, "invalid_json", parseError);
+    resultResponse(response, invoke("job.submit", *body), 202);
   });
   m_server->Get("/api/v1/jobs", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QJsonObject params;
-    if (request.has_param("projectId")) params.insert("projectId", QString::fromStdString(request.get_param_value("projectId")));
+    JsonObj params;
+    if (request.has_param("projectId")) params["projectId"] = request.get_param_value("projectId");
     resultResponse(response, invoke("job.list", params));
   });
   m_server->Get(R"(/api/v1/jobs/([0-9a-f-]+))", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("job.get", {{"jobId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("job.get", {{"jobId", matchText(request, 1)}}));
   });
   m_server->Post(R"(/api/v1/jobs/([0-9a-f-]+)/(cancel|retry))", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    const QString action = QString::fromStdString(request.matches[2]);
+    const std::string action = matchText(request, 2);
     resultResponse(response, invoke(action == "cancel" ? "job.cancel" : "job.retry",
-                                    {{"jobId", QString::fromStdString(request.matches[1])}}));
+                                    {{"jobId", matchText(request, 1)}}));
   });
   m_server->Get(R"(/api/v1/jobs/([0-9a-f-]+)/artifacts)", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("artifact.list", {{"jobId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("artifact.list", {{"jobId", matchText(request, 1)}}));
   });
   m_server->Get(R"(/api/v1/jobs/([0-9a-f-]+)/comparisons)", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("comparison.list", {{"jobId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("comparison.list", {{"jobId", matchText(request, 1)}}));
   });
   m_server->Put(R"(/api/v1/artifacts/([0-9a-f-]+)/baseline)", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("baseline.set", {{"artifactId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("baseline.set", {{"artifactId", matchText(request, 1)}}));
   });
   m_server->Get("/api/v1/baselines", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QJsonObject params; if (request.has_param("projectId")) params.insert("projectId", QString::fromStdString(request.get_param_value("projectId")));
+    JsonObj params;
+    if (request.has_param("projectId")) params["projectId"] = request.get_param_value("projectId");
     resultResponse(response, invoke("baseline.list", params));
   });
   m_server->Delete("/api/v1/baselines", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError; const QJsonObject body = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    resultResponse(response, invoke("baseline.remove", body));
+    std::string parseError;
+    const auto body = parseBody(request, &parseError);
+    if (!body) return sendError(response, 400, "invalid_json", parseError);
+    resultResponse(response, invoke("baseline.remove", *body));
   });
   m_server->Get("/api/v1/comparisons", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QJsonObject params;
-    for (const std::string &key : {"projectId", "status", "reviewStatus", "targetSetId", "engine", "viewportId", "search", "cursor"}) {
-      if (request.has_param(key)) params.insert(QString::fromStdString(key), QString::fromStdString(request.get_param_value(key)));
+    JsonObj params;
+    for (const std::string key : {"projectId", "status", "reviewStatus", "targetSetId", "engine", "viewportId", "search", "cursor"}) {
+      if (request.has_param(key)) params[key] = request.get_param_value(key);
     }
-    if (request.has_param("limit")) params.insert("limit", QString::fromStdString(request.get_param_value("limit")).toInt());
+    if (request.has_param("limit")) params["limit"] = parseStrictInt(request.get_param_value("limit"));
     resultResponse(response, invoke("comparison.list", params));
   });
   m_server->Get(R"(/api/v1/artifacts/([0-9a-f-]+)/content)", [requireAuth, invoke](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    const QJsonObject result = invoke("artifact.resolve", {{"artifactId", QString::fromStdString(request.matches[1])}});
-    if (result.contains("_error")) return sendError(response, 404, "not_found", "Artifact not found");
-    const QString path = result.value("absolutePath").toString();
-    if (!QFileInfo::exists(path)) return sendError(response, 404, "not_found", "Artifact file is missing");
+    const JsonObj result = invoke("artifact.resolve", {{"artifactId", matchText(request, 1)}});
+    if (jsonHas(result, "_error")) return sendError(response, 404, "not_found", "Artifact not found");
+    const std::string path = jsonStr(result, "absolutePath");
+    std::error_code existsError;
+    if (path.empty() || !std::filesystem::exists(path, existsError) || existsError) {
+      return sendError(response, 404, "not_found", "Artifact file is missing");
+    }
     response.set_header("Cache-Control", "private, no-store");
-    response.set_file_content(path.toStdString());
+    response.set_file_content(path);
   });
   m_server->Get(R"(/api/v1/jobs/([0-9a-f-]+)/events)", [this, requireAuth, invoke](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    const QString jobId = QString::fromStdString(request.matches[1]);
+    const std::string jobId = matchText(request, 1);
     auto stream = streamFor(jobId);
-    qint64 lastSequence = -1;
-    const std::string lastHeader = request.get_header_value("Last-Event-ID");
-    if (!lastHeader.empty()) lastSequence = QString::fromStdString(lastHeader).toLongLong();
-    const QJsonObject replay = invoke("job.events", {{"jobId", jobId}, {"afterSequence", lastSequence}});
+    const std::int64_t lastSequence = parseLastEventId(request.get_header_value("Last-Event-ID"));
+    const JsonObj replay = invoke("job.events", {{"jobId", jobId}, {"afterSequence", lastSequence}});
     {
-      std::lock_guard lock(stream->mutex);
-      for (const auto &value : replay.value("events").toArray()) {
-        const auto event = value.toObject();
-        bool duplicate = false;
-        for (const auto &known : stream->events) {
-          if (known.value("sequence") == event.value("sequence")) { duplicate = true; break; }
+      std::lock_guard streamsLock(m_streamsMutex);
+      std::lock_guard streamLock(stream->mutex);
+      if (!stream->closed) {
+        bool markedTerminal = false;
+        for (const Json &value : jsonArr(replay, "events")) {
+          JsonObj event = jsonValObj(value);
+          if (event.empty()) continue;
+          const bool terminalEvent = isTerminal(jsonStr(event, "type"));
+          if (insertSequenced(stream->events, std::move(event))) {
+            trimBufferedEvents(stream->events);
+            if (!stream->terminal && terminalEvent) {
+              stream->terminal = true;
+              stream->terminalOrder = ++m_terminalCounter;
+              markedTerminal = true;
+            }
+          }
         }
-        if (!duplicate) stream->events.push_back(event);
-        if (isTerminal(event.value("type").toString())) stream->terminal = true;
+        if (markedTerminal) evictTerminalStreamsLocked();
       }
     }
-    struct Cursor { size_t index = 0; };
-    auto cursor = std::make_shared<Cursor>();
-    {
-      std::lock_guard lock(stream->mutex);
-      while (cursor->index < stream->events.size() &&
-             stream->events[cursor->index].value("sequence").toVariant().toLongLong() <= lastSequence) {
-        ++cursor->index;
-      }
-    }
+
+    auto lastSentSequence = std::make_shared<std::int64_t>(lastSequence);
     response.set_header("Cache-Control", "no-cache");
     response.set_header("X-Accel-Buffering", "no");
-    response.set_chunked_content_provider("text/event-stream", [stream, cursor](size_t, httplib::DataSink &sink) {
-      QJsonObject event;
+    response.set_chunked_content_provider("text/event-stream", [stream, lastSentSequence](size_t, httplib::DataSink &sink) {
+      JsonObj event;
+      bool hasEvent = false;
+      bool closeStream = false;
       {
         std::unique_lock lock(stream->mutex);
         stream->changed.wait_for(lock, std::chrono::seconds(15), [&] {
-          return cursor->index < stream->events.size() || stream->terminal;
+          const bool pending = std::any_of(stream->events.begin(), stream->events.end(), [&](const JsonObj &candidate) {
+            return sequenceOf(candidate) > *lastSentSequence;
+          });
+          return pending || stream->terminal || stream->closed;
         });
-        if (cursor->index < stream->events.size()) event = stream->events[cursor->index++];
-        else if (stream->terminal) { sink.done(); return false; }
+        if (stream->closed) {
+          closeStream = true;
+        } else {
+          const auto pending = std::find_if(stream->events.begin(), stream->events.end(), [&](const JsonObj &candidate) {
+            return sequenceOf(candidate) > *lastSentSequence;
+          });
+          if (pending != stream->events.end()) {
+            event = *pending;
+            hasEvent = true;
+          } else if (stream->terminal) {
+            closeStream = true;
+          }
+        }
       }
-      if (event.isEmpty()) return sink.write(": keepalive\n\n", 13);
-      const QByteArray payload = QJsonDocument(event).toJson(QJsonDocument::Compact);
-      const QByteArray line = "id: " + QByteArray::number(event.value("sequence").toVariant().toLongLong()) +
-                              "\ndata: " + payload + "\n\n";
-      return sink.write(line.constData(), line.size());
+      if (closeStream) {
+        sink.done();
+        return false;
+      }
+      if (!hasEvent) return sink.write(": keepalive\n\n", 13);
+      const std::int64_t sequence = sequenceOf(event);
+      const std::string line = "id: " + std::to_string(sequence) + "\ndata: " + jsonCompact(event) + "\n\n";
+      if (!sink.write(line.data(), line.size())) return false;
+      *lastSentSequence = sequence;
+      return true;
     });
   });
   m_server->Get("/api/v1/schedules", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QJsonObject params;
-    if (request.has_param("projectId")) params.insert("projectId", QString::fromStdString(request.get_param_value("projectId")));
+    JsonObj params;
+    if (request.has_param("projectId")) params["projectId"] = request.get_param_value("projectId");
     resultResponse(response, invoke("schedule.list", params));
   });
   m_server->Post("/api/v1/schedules", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    QString parseError;
+    std::string parseError;
     const auto body = parseBody(request, &parseError);
-    if (!parseError.isEmpty()) return sendError(response, 400, "invalid_json", parseError);
-    resultResponse(response, invoke("schedule.upsert", body), 201);
+    if (!body) return sendError(response, 400, "invalid_json", parseError);
+    resultResponse(response, invoke("schedule.upsert", *body), 201);
   });
   m_server->Delete(R"(/api/v1/schedules/([0-9a-f-]+))", [requireAuth, invoke, resultResponse](const httplib::Request &request, httplib::Response &response) {
     if (!requireAuth(request, response)) return;
-    resultResponse(response, invoke("schedule.remove", {{"scheduleId", QString::fromStdString(request.matches[1])}}));
+    resultResponse(response, invoke("schedule.remove", {{"scheduleId", matchText(request, 1)}}));
   });
   m_server->set_error_handler([](const httplib::Request &, httplib::Response &response) {
     if (response.status == 404) sendError(response, 404, "not_found", "API route not found");
