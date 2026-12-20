@@ -2,7 +2,7 @@ add_executable(cybersnapper-core-tests TestCore.cpp)
 target_link_libraries(cybersnapper-core-tests PRIVATE cybersnapper_core ${CYBERSNAPPER_SQLITE_TARGET})
 add_test(NAME cybersnapper-core-tests COMMAND cybersnapper-core-tests)
 
-if(CYBERSNAPPER_BUILD_GUI)
+if(CYBERSNAPPER_BUILD_GUI AND CYBERSNAPPER_BUILD_GUI_TESTS)
   add_executable(cybersnapper-gui-tests TestGui.cpp)
   target_link_libraries(cybersnapper-gui-tests PRIVATE cybersnapper_gui Nuski::agent)
   add_test(NAME cybersnapper-gui-tests COMMAND cybersnapper-gui-tests)
