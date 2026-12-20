@@ -1,47 +1,56 @@
 #pragma once
 
+#include "core/JsonUtil.h"
 #include "core/Models.h"
+#include "core/TimeUtil.h"
 
-#include <QDateTime>
-#include <QHash>
-#include <QJsonObject>
-#include <QObject>
-#include <QSet>
-#include <QTimer>
+#include <nuski/core/event_loop.h>
+#include <nuski/core/signal.h>
+#include <nuski/core/weak_ref.h>
+
 #include <functional>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace CyberSnapper {
 
 class JobManager;
 class ProjectStore;
 
-class Scheduler final : public QObject {
-  Q_OBJECT
+class Scheduler final : public nuski::WeakAnchor {
 public:
-  using StoreProvider = std::function<QList<ProjectStore *>()>;
-  using Submitter = std::function<QString(ProjectStore *, JobRequest, QString *)>;
+  using StoreProvider = std::function<std::vector<ProjectStore *>()>;
+  using Submitter = std::function<std::string(ProjectStore *, JobRequest, std::string *)>;
 
-  Scheduler(JobManager *jobs, StoreProvider stores, Submitter submitter,
-            QObject *parent = nullptr);
+  Scheduler(nuski::EventLoop &loop, JobManager *jobs, StoreProvider stores, Submitter submitter);
+  ~Scheduler();
+
+  Scheduler(const Scheduler &) = delete;
+  Scheduler &operator=(const Scheduler &) = delete;
+
   void start();
   void stop();
   void checkNow();
 
-  static QDateTime nextOccurrence(const QJsonObject &recurrence, const QDateTime &afterUtc,
-                                  QString *error = nullptr);
+  static std::optional<SysTime> nextOccurrence(const JsonObj &recurrence, SysTime afterUtc,
+                                               std::string *error = nullptr);
 
-signals:
-  void scheduleEvent(const QString &projectId, const QJsonObject &event);
+  nuski::Signal<std::string, JsonObj> scheduleEvent;
 
 private:
+  nuski::EventLoop &m_loop;
   JobManager *m_jobs;
   StoreProvider m_stores;
   Submitter m_submitter;
-  QTimer m_timer;
-  QSet<QString> m_inFlightSchedules;
-  QHash<QString, QString> m_jobToSchedule;
+  nuski::EventLoop::TimerId m_timer = 0;
+  nuski::ScopedConnection m_jobConnection;
+  std::unordered_set<std::string> m_inFlightSchedules;
+  std::unordered_map<std::string, std::string> m_jobToSchedule;
 
-  void handleJobEvent(const QString &projectId, const QJsonObject &event);
+  void handleJobEvent(const std::string &projectId, const JsonObj &event);
 };
 
 } // namespace CyberSnapper

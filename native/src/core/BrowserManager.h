@@ -1,70 +1,78 @@
 #pragma once
 
-#include <QHash>
-#include <QElapsedTimer>
-#include <QJsonObject>
-#include <QObject>
-#include <QQueue>
-#include <QStringList>
-#include <QTimer>
-#include <optional>
+#include "core/AsyncProcess.h"
+#include "core/JsonUtil.h"
 
-class QProcess;
+#include <nuski/core/event_loop.h>
+#include <nuski/core/signal.h>
+#include <nuski/core/weak_ref.h>
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace CyberSnapper {
 
-class BrowserManager final : public QObject {
-  Q_OBJECT
+class BrowserManager final : public nuski::WeakAnchor {
 public:
-  explicit BrowserManager(QObject *parent = nullptr);
-  ~BrowserManager() override;
+  explicit BrowserManager(nuski::EventLoop &loop);
+  ~BrowserManager();
 
-  QJsonObject status();
-  QJsonObject install(const QString &engine, bool force = false);
-  QJsonObject verify(const QString &engine);
-  QJsonObject cancel(const QString &installId);
-  QJsonObject cancelAll();
-  QJsonObject task(const QString &installId) const;
+  BrowserManager(const BrowserManager &) = delete;
+  BrowserManager &operator=(const BrowserManager &) = delete;
+
+  JsonObj status();
+  JsonObj install(const std::string &engine, bool force = false);
+  JsonObj verify(const std::string &engine);
+  JsonObj cancel(const std::string &installId);
+  JsonObj cancelAll();
+  JsonObj task(const std::string &installId) const;
   bool hasPendingOperations() const;
   int queuedCount() const;
   void shutdown();
 
-signals:
-  void progressPublished(const QJsonObject &data);
-  void finishedPublished(const QJsonObject &data);
+  nuski::Signal<JsonObj> progressPublished;
+  nuski::Signal<JsonObj> finishedPublished;
 
 private:
   struct Task {
-    QString id;
-    QString engine;
-    QString operation;
+    std::string id;
+    std::string engine;
+    std::string operation;
     bool force = false;
   };
 
-  QQueue<Task> m_queue;
+  nuski::EventLoop &m_loop;
+  std::deque<Task> m_queue;
   std::optional<Task> m_active;
-  QProcess *m_process = nullptr;
-  QByteArray m_stdoutBuffer;
-  QByteArray m_stderrBuffer;
-  QStringList m_logs;
-  QJsonObject m_workerResult;
-  QHash<QString, QJsonObject> m_tasks;
-  QHash<QString, QJsonObject> m_engineResults;
-  QStringList m_taskOrder;
+  std::unique_ptr<AsyncProcess> m_process;
+  std::vector<nuski::ScopedConnection> m_processConnections;
+  std::string m_stdoutBuffer;
+  std::string m_stderrBuffer;
+  std::vector<std::string> m_logs;
+  JsonObj m_workerResult;
+  std::unordered_map<std::string, JsonObj> m_tasks;
+  std::unordered_map<std::string, JsonObj> m_engineResults;
+  std::vector<std::string> m_taskOrder;
   bool m_shuttingDown = false;
-  QElapsedTimer m_elapsed;
-  QTimer m_progressTimer;
+  std::int64_t m_startedSteadyMs = 0;
+  nuski::EventLoop::TimerId m_progressTimer = 0;
+  nuski::EventLoop::TimerId m_cancelKillTimer = 0;
 
-  static bool validEngine(const QString &engine);
-  static QJsonObject failure(const QString &code, const QString &message, int status = 400);
-  QJsonObject enqueue(const QString &engine, const QString &operation, bool force);
+  static bool validEngine(const std::string &engine);
+  static JsonObj failure(const std::string &code, const std::string &message, int status = 400);
+  JsonObj enqueue(const std::string &engine, const std::string &operation, bool force);
   void updateQueuePositions();
   void startNext();
-  void consumeOutput(QByteArray &buffer, const QByteArray &chunk, bool structured);
-  void processLine(const QByteArray &line, bool structured);
-  void appendLog(const QString &line);
-  void finishActive(QJsonObject result, int exitCode = -1);
-  void finishQueued(const Task &task, const QString &state, const QString &message);
+  void consumeOutput(std::string &buffer, std::string_view chunk, bool structured);
+  void processLine(std::string_view line, bool structured);
+  void appendLog(const std::string &line);
+  void finishActive(JsonObj result, int exitCode = -1);
+  void finishQueued(const Task &task, const std::string &state, const std::string &message);
 };
 
 } // namespace CyberSnapper

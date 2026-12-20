@@ -1,16 +1,15 @@
 #pragma once
 
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QString>
-#include <QStringList>
-#include <QVector>
+#include "core/JsonUtil.h"
+
+#include <string>
+#include <vector>
 
 namespace CyberSnapper {
 
 struct Viewport {
-  QString id;
-  QString name;
+  std::string id;
+  std::string name;
   int width = 1920;
   int height = 1080;
   double deviceScaleFactor = 1.0;
@@ -20,32 +19,32 @@ struct Viewport {
 
 struct PresentationSettings {
   bool enabled = false;
-  QString scene{"aurora"};
-  QString frame{"auto"};
-  QString aspect{"auto"};
-  QString padding{"balanced"};
-  QString shadow{"soft"};
-  QString solidColor{"#0B1220"};
+  std::string scene{"aurora"};
+  std::string frame{"auto"};
+  std::string aspect{"auto"};
+  std::string padding{"balanced"};
+  std::string shadow{"soft"};
+  std::string solidColor{"#0B1220"};
 };
 
 struct ContentBlockingSettings {
   bool enabled = true;
-  QString consentStrategy{"rejectThenDismiss"};
-  QStringList subscriptionIds{QStringLiteral("easylist-cookie"), QStringLiteral("ublock-cookie")};
-  QStringList customRulesetIds;
-  QStringList disabledDomains;
-  QString versionPolicy{"latest"};
+  std::string consentStrategy{"rejectThenDismiss"};
+  std::vector<std::string> subscriptionIds{"easylist-cookie", "ublock-cookie"};
+  std::vector<std::string> customRulesetIds;
+  std::vector<std::string> disabledDomains;
+  std::string versionPolicy{"latest"};
 };
 
 struct CaptureProfile {
-  QString id;
-  QString name;
-  QVector<Viewport> viewports;
-  QStringList engines{"chromium"};
-  QStringList formats{"png"};
-  QString captureMode{"fullPage"};
-  QString colorScheme{QStringLiteral("light")};
-  QString elementSelector;
+  std::string id;
+  std::string name;
+  std::vector<Viewport> viewports;
+  std::vector<std::string> engines{"chromium"};
+  std::vector<std::string> formats{"png"};
+  std::string captureMode{"fullPage"};
+  std::string colorScheme{"light"};
+  std::string elementSelector;
   double initialDelay = 1.5;
   double scrollDelay = 1.8;
   double finalDelay = 1.0;
@@ -55,78 +54,78 @@ struct CaptureProfile {
   int maxScrollSeconds = 120;
   int maxPageHeight = 100000;
   bool stripWhitespace = true;
-  QStringList blocklist;
-  QStringList hideSelectors;
-  QString waitForSelector;
-  QString namingTemplate{QStringLiteral("{url}-{preset}")};
-  QString collisionPolicy{"version"};
+  std::vector<std::string> blocklist;
+  std::vector<std::string> hideSelectors;
+  std::string waitForSelector;
+  std::string namingTemplate{"{url}-{preset}"};
+  std::string collisionPolicy{"version"};
   int webpQuality = 80;
   int avifQuality = 50;
-  QString pdfFormat{"A4"};
+  std::string pdfFormat{"A4"};
   bool pdfLandscape = false;
-  QString pdfMargin{"0"};
+  std::string pdfMargin{"0"};
   bool comparisonEnabled = false;
   double pixelThreshold = 0.10;
   double mismatchThreshold = 0.001;
-  QStringList comparisonIgnoreSelectors;
+  std::vector<std::string> comparisonIgnoreSelectors;
   PresentationSettings presentation;
   ContentBlockingSettings contentBlocking;
 };
 
 struct CaptureTarget {
-  QString id;
-  QString name;
-  QString url;
-  QString targetSetId;
-  QString targetSetName;
+  std::string id;
+  std::string name;
+  std::string url;
+  std::string targetSetId;
+  std::string targetSetName;
   bool enabled = true;
 };
 
 struct JobRequest {
-  QString id;
-  QString projectId;
-  QString projectRoot;
-  QString profileId;
-  QString source{"gui"};
-  QStringList urls;
-  QString targetSetId;
-  QVector<CaptureTarget> targets;
+  std::string id;
+  std::string projectId;
+  std::string projectRoot;
+  std::string profileId;
+  std::string source{"gui"};
+  std::vector<std::string> urls;
+  std::string targetSetId;
+  std::vector<CaptureTarget> targets;
   CaptureProfile profile;
-  QJsonObject baselines;
+  JsonObj baselines;
   bool allowLocalhost = false;
-  QString rulesetDigest;
-  QString rulesetRelativePath;
-  QJsonObject rulesetSources;
-  QStringList rulesetWarnings;
+  std::string rulesetDigest;
+  std::string rulesetRelativePath;
+  JsonObj rulesetSources;
+  std::vector<std::string> rulesetWarnings;
 };
 
 struct JobRecord {
-  QString id;
-  QString projectId;
-  QString status;
-  QString source;
-  QString createdAt;
-  QString startedAt;
-  QString finishedAt;
-  QString error;
+  std::string id;
+  std::string projectId;
+  std::string status;
+  std::string source;
+  std::string createdAt;
+  std::string startedAt;
+  std::string finishedAt;
+  std::string error;
   int completedArtifacts = 0;
   int failedArtifacts = 0;
-  QJsonObject request;
+  JsonObj request;
 };
 
 CaptureProfile defaultProfile();
-QJsonObject toJson(const Viewport &viewport);
-Viewport viewportFromJson(const QJsonObject &object);
-QJsonObject toJson(const CaptureProfile &profile);
-CaptureProfile profileFromJson(const QJsonObject &object);
-QJsonObject toJson(const CaptureTarget &target);
-CaptureTarget captureTargetFromJson(const QJsonObject &object);
-QJsonObject toJson(const JobRequest &request);
-JobRequest jobRequestFromJson(const QJsonObject &object);
-QJsonObject toJson(const JobRecord &record);
+JsonObj toJson(const Viewport &viewport);
+Viewport viewportFromJson(const JsonObj &object);
+JsonObj toJson(const CaptureProfile &profile);
+CaptureProfile profileFromJson(const JsonObj &object);
+JsonObj toJson(const CaptureTarget &target);
+CaptureTarget captureTargetFromJson(const JsonObj &object);
+JsonObj toJson(const JobRequest &request);
+JobRequest jobRequestFromJson(const JsonObj &object);
+JsonObj toJson(const JobRecord &record);
 
-QString utcNow();
-QString newId();
-QString normalizedJobStatus(const QString &status);
+std::string utcNow();
+std::string newId();
+std::string normalizedJobStatus(const std::string &status);
 
 } // namespace CyberSnapper

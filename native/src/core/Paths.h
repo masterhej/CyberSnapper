@@ -1,20 +1,20 @@
 #pragma once
 
-#include <QString>
+#include <string>
 
 namespace CyberSnapper::Paths {
 
-QString appConfigDir();
-QString appDataDir();
-QString cacheDir();
-QString runtimeDir();
-QString defaultProjectRoot();
-QString agentServerName();
-QString agentExecutable();
-QString guiExecutable();
-QString workerEntry();
-QString nodeExecutable();
-QString browserCacheDir();
-bool ensureDirectory(const QString &path, QString *error = nullptr);
+std::string appConfigDir();
+std::string appDataDir();
+std::string cacheDir();
+std::string runtimeDir();
+std::string defaultProjectRoot();
+std::string agentServerName();
+std::string agentExecutable();
+std::string guiExecutable();
+std::string workerEntry();
+std::string nodeExecutable();
+std::string browserCacheDir();
+bool ensureDirectory(const std::string &path, std::string *error = nullptr);
 
 } // namespace CyberSnapper::Paths

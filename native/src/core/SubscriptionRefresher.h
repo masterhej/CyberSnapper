@@ -1,68 +1,62 @@
 #pragma once
 
-#include <QObject>
-#include <QString>
-#include <QJsonObject>
+#include "core/JsonUtil.h"
 
-#include <functional>
+#include <nuski/core/event_loop.h>
+#include <nuski/core/signal.h>
+#include <nuski/core/thread_pool.h>
+#include <nuski/core/weak_ref.h>
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
 #include <memory>
-
-class QNetworkAccessManager;
-class QTimer;
-class QUrl;
+#include <string>
+#include <unordered_set>
 
 namespace CyberSnapper {
 
-struct SubscriptionInfo;
-
-// Downloads and refreshes curated community filter lists into the app-local
-// cache. Runs only inside the agent process and never during a capture:
-// captures read whatever snapshot was current when they were submitted.
-//
-// Safety rules mirror worker/src/network.ts: explicit HTTPS only, no embedded
-// credentials, resolved hosts must be public, redirects are validated hop by
-// hop, each transfer is capped in size and time, and a failed refresh keeps
-// the last known good list.
-class SubscriptionRefresher final : public QObject {
-  Q_OBJECT
+class SubscriptionRefresher final : public nuski::WeakAnchor {
 public:
   struct CacheMeta {
-    QString digest;
-    QString etag;
-    QString lastModified;
-    qint64 ruleCount = 0;
-    QString fetchedAt;
-    QString expiresAt;
+    std::string digest;
+    std::string etag;
+    std::string lastModified;
+    std::int64_t ruleCount = 0;
+    std::string fetchedAt;
+    std::string expiresAt;
   };
 
-  explicit SubscriptionRefresher(QObject *parent = nullptr);
-  ~SubscriptionRefresher() override;
+  explicit SubscriptionRefresher(nuski::EventLoop &loop);
+  ~SubscriptionRefresher();
+
+  SubscriptionRefresher(const SubscriptionRefresher &) = delete;
+  SubscriptionRefresher &operator=(const SubscriptionRefresher &) = delete;
 
   void start();
   void stop();
-
-  // True while any transfer is in flight.
   bool busy() const;
+  void refreshNow(const std::string &subscriptionId = {});
 
-  // Force a refresh of one subscription (empty id = all due entries).
-  void refreshNow(const QString &subscriptionId);
-
-signals:
-  void refreshed(const QString &subscriptionId, bool ok, const QString &message);
-  void warning(const QString &message);
+  nuski::Signal<std::string, bool, std::string> refreshed;
+  nuski::Signal<std::string> warning;
 
 private:
-  void refreshOne(const QString &subscriptionId, const QUrl &url, int redirectBudget);
-  void issueRequest(const QUrl &url, const SubscriptionInfo *info, const QString &subscriptionId,
-                    int redirectBudget, std::function<void(const QString &)> finishFailure);
+  void enqueueSubscription(const std::string &subscriptionId);
+  void pumpNext();
   void scheduleNextCheck();
 
-  QNetworkAccessManager *m_network = nullptr;
-  std::unique_ptr<QTimer> m_timer;
-  QStringList m_pending;
+  nuski::EventLoop &m_loop;
+  std::unique_ptr<nuski::ThreadPool> m_pool;
+  std::unique_ptr<nuski::SerialLane> m_lane;
+  nuski::EventLoop::TimerId m_hourlyTimer = 0;
+  nuski::EventLoop::TimerId m_initialTimer = 0;
+  std::deque<std::string> m_queue;
+  std::unordered_set<std::string> m_pendingSet;
+  bool m_inFlight = false;
+  std::shared_ptr<std::atomic_bool> m_cancelFlag;
 };
 
-// Reads the cache metadata sidecar for a subscription (rule count, freshness).
-QJsonObject subscriptionCacheMeta(const QString &subscriptionId);
+JsonObj subscriptionCacheMeta(const std::string &subscriptionId);
 
 } // namespace CyberSnapper

@@ -1,23 +1,68 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(CyberSnapper VERSION 2.4.1 LANGUAGES CXX)
+project(CyberSnapper VERSION 2.4.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
-set(CMAKE_AUTOUIC ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(APPLE)
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
+
+option(CYBERSNAPPER_BUILD_GUI "Build CyberSnapper Nuski desktop GUI" OFF)
 option(CYBERSNAPPER_BUILD_TESTS "Build native CyberSnapper tests" ON)
+set(CYBERSNAPPER_NUSKI_DIR "" CACHE PATH "Optional path to a local Nuski checkout")
+set(CYBERSNAPPER_NUSKI_GIT_REPOSITORY "https://github.com/cyberfracture/nuski.git" CACHE STRING "Nuski Git repository for FetchContent fallback")
+set(CYBERSNAPPER_NUSKI_GIT_TAG "main" CACHE STRING "Nuski Git tag or branch for FetchContent fallback")
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Widgets Network Sql Svg)
+# Resolve Nuski: explicit path -> env override -> sibling ../nuski -> installed package -> FetchContent
+set(_cybersnapper_nuski_dir "${CYBERSNAPPER_NUSKI_DIR}")
+if(NOT _cybersnapper_nuski_dir AND DEFINED ENV{CYBERSNAPPER_NUSKI_DIR} AND NOT "$ENV{CYBERSNAPPER_NUSKI_DIR}" STREQUAL "")
+  set(_cybersnapper_nuski_dir "$ENV{CYBERSNAPPER_NUSKI_DIR}")
+endif()
+if(NOT _cybersnapper_nuski_dir AND EXISTS "${CMAKE_SOURCE_DIR}/../nuski/CMakeLists.txt")
+  set(_cybersnapper_nuski_dir "${CMAKE_SOURCE_DIR}/../nuski")
+endif()
+
+if(_cybersnapper_nuski_dir AND EXISTS "${_cybersnapper_nuski_dir}/CMakeLists.txt")
+  message(STATUS "CyberSnapper: using local Nuski source at ${_cybersnapper_nuski_dir}")
+  set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
+  set(NUSKI_INSTALL OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${_cybersnapper_nuski_dir}" "${CMAKE_BINARY_DIR}/_deps/nuski-build" EXCLUDE_FROM_ALL)
+else()
+  find_package(Nuski QUIET COMPONENTS core gfx window gpu ui canvas agent)
+  if(NOT Nuski_FOUND)
+    message(STATUS "CyberSnapper: fetching Nuski from ${CYBERSNAPPER_NUSKI_GIT_REPOSITORY} (${CYBERSNAPPER_NUSKI_GIT_TAG})")
+    include(FetchContent)
+    set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
+    set(NUSKI_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(Nuski
+      GIT_REPOSITORY "${CYBERSNAPPER_NUSKI_GIT_REPOSITORY}"
+      GIT_TAG "${CYBERSNAPPER_NUSKI_GIT_TAG}"
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(Nuski)
+  endif()
+endif()
+
+find_package(SQLite3 REQUIRED)
+if(TARGET SQLite3::SQLite3)
+  set(CYBERSNAPPER_SQLITE_TARGET SQLite3::SQLite3)
+else()
+  set(CYBERSNAPPER_SQLITE_TARGET SQLite::SQLite3)
+endif()
+find_package(CURL REQUIRED)
 
 add_subdirectory(native)
 
 if(CYBERSNAPPER_BUILD_TESTS)
   enable_testing()
-  find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
   add_subdirectory(native/tests)
 endif()
 
