@@ -88,6 +88,8 @@ public:
   bool isRulesetChecked(std::size_t index) const noexcept;
   bool isEditorEnabled() const noexcept;
 
+  bool onKey(const nuski::ui::KeyEvent &e, nuski::ui::UiContext &c) override;
+
   nuski::Signal<JsonObj> settingsAccepted;
 
 private:

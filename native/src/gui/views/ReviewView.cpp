@@ -124,8 +124,8 @@ struct ReviewView::Impl : nuski::WeakAnchor {
     m_table = &left.emplace<TableView>();
     m_table->accessibleName = "Comparisons";
     m_table->flexGrow = 1;
-    m_table->setColumns({{"review", "Review", 110, 75, false}, {"result", "Result", 96, 70, false},
-                         {"change", "Change", 78, 65, false}, {"target", "Target", 180, 80, false}});
+    m_table->setColumns({{"review", "Review", 98, 75, false}, {"result", "Result", 122, 70, false},
+                         {"change", "Change", 76, 65, false}, {"target", "Target", 170, 80, false}});
     m_table->setRowKeyProvider([this](std::size_t i) { return m_rows.at(i).id; });
     m_table->keep(m_table->selectionChanged.connect([this](std::size_t) {
       m_requestedId.clear();

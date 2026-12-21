@@ -413,7 +413,7 @@ struct CaptureView::Impl {
     status->semanticId = "captureStatus";
     status->wordWrap = true;
     status->flexGrow = 1;
-    status->preferred = {120, 44};
+    status->preferred.width = 120;
     progress = &pinned.emplace<ProgressBar>();
     progress->semanticId = "captureProgress";
     progress->preferred.height = 10;

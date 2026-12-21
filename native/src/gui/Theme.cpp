@@ -7,8 +7,10 @@
 #include <nuski/window/window.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
+#include <filesystem>
 #include <utility>
 
 namespace CyberSnapper::Gui {
@@ -87,6 +89,42 @@ std::optional<nuski::gfx::FontFace> loadUiFont() {
 }
 
 std::optional<nuski::gfx::FontFace> loadMonospaceFont() {
+  namespace fs = std::filesystem;
+#if defined(_WIN32)
+  const auto winDir = Platform::getEnv("WINDIR");
+  const fs::path winFonts = fs::path(winDir.empty() ? "C:/Windows" : winDir) / "Fonts";
+  const std::array<fs::path, 3> candidates{
+      winFonts / "consola.ttf",
+      winFonts / "CascadiaMono.ttf",
+      winFonts / "cour.ttf",
+  };
+#elif defined(__APPLE__)
+  const std::array<fs::path, 4> candidates{
+      "/System/Library/Fonts/Menlo.ttc",
+      "/System/Library/Fonts/SFNSMono.ttf",
+      "/System/Library/Fonts/Monaco.ttf",
+      "/System/Library/Fonts/Supplemental/Courier New.ttf",
+  };
+#else
+  const std::array<fs::path, 11> candidates{
+      "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+      "/usr/share/fonts/TTF/NotoMono-Regular.ttf",
+      "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+      "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+      "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+      "/usr/share/fonts/TTF/LiberationMono-Regular.ttf",
+      "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+      "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+      "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+  };
+#endif
+  std::error_code ec;
+  for (const auto &path : candidates) {
+    if (!fs::is_regular_file(path, ec)) continue;
+    if (auto face = nuski::gfx::FontFace::loadFile(path, 0)) return face;
+  }
   for (const auto &font : nuski::gfx::discoverSystemFonts()) {
     if (font.names.italic || font.names.weight != 400) continue;
     const auto name = Platform::toLowerAscii(font.names.family);

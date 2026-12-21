@@ -269,7 +269,7 @@ HistoryView::HistoryView(AppHost &host)
   m_impl->jobsTable->flexGrow = 1.f;
   m_impl->jobsTable->setColumns({{"created", "Created", 160.f, 100.f, true, true},
                                  {"status", "Status", 105.f, 72.f, true, true},
-                                 {"source", "Source", 120.f, 74.f, true, true},
+                                 {"source", "Source", 210.f, 74.f, true, true},
                                  {"createdFiles", "Files created", 96.f, 76.f, true, true},
                                  {"fileErrors", "File errors", 88.f, 72.f, true, true}});
   m_impl->jobSummary = &jobsGroup.body.emplace<HelperBanner>("Select a capture job to see its files and details.");

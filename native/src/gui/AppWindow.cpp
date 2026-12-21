@@ -122,7 +122,7 @@ void AppWindow::buildUi() {
   m_projectCombo = &m_navBar->emplace<SelectBox>();
   m_projectCombo->semanticId = "projectCombo";
   m_projectCombo->accessibleName = "Project";
-  m_projectCombo->preferred.width = 180;
+  m_projectCombo->preferred.width = 216;
   m_projectCombo->minSize.width = 96;
   m_projectCombo->keep(m_projectCombo->changed.connect([this](std::size_t) {
     switchProjectTo(m_projectCombo->currentData());
@@ -252,6 +252,7 @@ void AppWindow::showToast(const std::string &title, const std::string &body,
 }
 
 void AppWindow::setStatusMessage(const std::string &message, int durationMs) {
+  if (m_headlessScreenshotMode) return;
   if (m_statusTimer) m_loop.cancelTimer(std::exchange(m_statusTimer, 0));
   m_statusBar->setSegment("message", message);
   if (durationMs > 0 && !message.empty()) {

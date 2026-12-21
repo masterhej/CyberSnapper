@@ -412,4 +412,12 @@ void ContentBlockingDialog::acceptDialog() {
   saveNext(saveNext, *this, 0);
 }
 
+bool ContentBlockingDialog::onKey(const nuski::ui::KeyEvent &e, nuski::ui::UiContext &c) {
+  if (e.key == nuski::window::Key::Return) {
+    acceptDialog();
+    return true;
+  }
+  return ModalDialog::onKey(e, c);
+}
+
 } // namespace CyberSnapper::Gui
