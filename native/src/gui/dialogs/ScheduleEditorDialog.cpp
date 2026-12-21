@@ -123,6 +123,7 @@ private:
     const std::string oldZone = jsonStr(recurrence, "timeZone", TimeZone::systemTimeZoneId());
     m_name = &addScheduleControl<nuski::ui::LineEdit>(form, "Name", jsonStr(m_existing, "name", "Daily capture"));
     m_name->semanticId = "scheduleEditor/name";
+    initialFocus = nuski::WeakRef<nuski::ui::Widget>(*m_name);
     m_enabled = &form.emplace<nuski::ui::CheckBox>("Enabled", jsonBool(m_existing, "enabled", true));
     m_enabled->semanticId = "scheduleEditor/enabled";
     m_enabled->flexShrink = 0.f;

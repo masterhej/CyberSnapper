@@ -131,6 +131,7 @@ void AppWindow::buildUi() {
   m_navActionsHost->align = Align::Center;
   m_navBar->emplace<Widget>().flexGrow = 1;
   m_moreButton = &m_navBar->emplace<Button>("More…");
+  m_moreButton->semanticId = "moreButton";
   m_moreButton->flexShrink = 0;
   m_moreButton->keep(m_moreButton->clicked.connect([this] { openMoreMenu(); }));
 
@@ -191,7 +192,7 @@ void AppWindow::openMoreMenu() {
   for (const auto &key : m_state.toolbarOrder()) {
     if (std::ranges::find(pinned, key) != pinned.end()) continue;
     if (auto *action = m_actions.find(key))
-      menu->addItem(key, action->label, action->checkable, action->checked);
+      menu->addItem(key, action->label, action->checkable, action->checked, action->shortcutHint);
   }
   if (!menu->children().empty()) menu->addSeparator();
   menu->addItem("customize", m_actions.find("customize")->label);

@@ -17,6 +17,10 @@ Nuski incorporates derived Unicode character property, BiDi, line-break,
 grapheme, and CLDR plural tables licensed under the **Unicode License v3**
 (`Unicode-3.0`).
 
+Nuski also includes normalization and case-mapping tables derived from the
+[Unicode 16.0.0 Character Database](https://www.unicode.org/Public/16.0.0/ucd/ReadMe.txt)
+under the same license. © 2024 Unicode, Inc.
+
 > Copyright © 2004-2023 Unicode, Inc. All rights reserved.
 > Licensed under the Unicode License v3 reproduced in `LICENSES/Unicode-3.0.txt`.
 

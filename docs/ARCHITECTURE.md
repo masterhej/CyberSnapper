@@ -11,6 +11,8 @@ CyberSnapper separates presentation, orchestration, and untrusted web execution:
 | `cybersnapper-cli` | Native automation CLI | None; talks to the agent |
 | `worker/dist/main.cjs` | One capture job using Playwright and Sharp | Artifacts inside the selected project |
 
+The agent provides optional system tray integration and desktop notifications through `PlatformTray` (backed by `Nuski::desktop` D-Bus StatusNotifierItem/Notifications on Linux and native Win32 tray APIs on Windows), and `PlatformUtil` opens local files and explicit `http`/`https` URLs through `Nuski::desktop::openExternal`.
+
 GUI and CLI requests use versioned, length-prefixed JSON over local IPC (`AF_UNIX` domain sockets on POSIX, Named Pipes on Windows). The OS user is the IPC security boundary. The protocol rejects frames larger than 16 MiB.
 
 The agent launches one worker process per active job and exchanges protocol-v2 newline-delimited JSON. The agent assigns final event sequence numbers, transactionally applies state changes with their events, and then broadcasts them to GUI/CLI/API consumers. Heartbeats detect a hung worker. Worker crashes become terminal failed jobs; persisted queued jobs are recovered in global FIFO order, while jobs left running after an agent crash are marked interrupted when the project reopens.

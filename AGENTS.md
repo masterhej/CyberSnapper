@@ -65,7 +65,8 @@ format.
 - The worker speaks protocol v2 (`worker/src/protocol.ts`); the native side
   mirrors those shapes in `Models.h`. When you change one side, keep the
   other in sync.
-- `cybersnapper_core` links `Nuski::core`, `SQLite3`, and `libcurl`;
+- `cybersnapper_core` links `Nuski::core`, `Nuski::desktop`, `SQLite3`, and
+  `libcurl`; `cybersnapper-agent` adds `Nuski::gfx` for tray icons, and
   `cybersnapper_gui` adds `Nuski::ui`, `Nuski::window`, `Nuski::gpu`,
   `Nuski::canvas`, and `Nuski::agent`. Register new core sources in
   `native/CMakeLists.txt` and GUI sources in `native/src/gui/gui.cmake`.

@@ -162,7 +162,7 @@ public:
     };
 
     auto &general = page("general", "General");
-    text(general, "Profile name", m_profile.name);
+    auto &name = text(general, "Profile name", m_profile.name);
     choice(general, "Capture mode", m_profile.captureMode,
            {{"Full page", "fullPage"}, {"Viewport", "viewport"}, {"Element", "element"}});
     text(general, "Element selector", m_profile.elementSelector);
@@ -197,6 +197,7 @@ public:
     if (tab == "preparation") tab = "pagepreparation";
     tabs.selectKey(tight ? "presentation" : tab);
     stack.active = tabs.currentIndex();
+    if (!tight && stack.active == 0) initialFocus = nuski::WeakRef<Widget>(name);
 
     m_error = &body.emplace<StyledLabel>("", 13.f, StyledLabel::Tone::Danger);
     m_error->visible = false;
@@ -250,11 +251,12 @@ private:
     return result;
   }
 
-  void text(FlexBox &parent, const std::string &label, std::string &value) {
+  LineEdit &text(FlexBox &parent, const std::string &label, std::string &value) {
     auto &edit = field<LineEdit>(parent, label, value);
     edit.keep(edit.changed.connect([this, &value](const std::string &v) {
       if (!m_filling) value = v;
     }));
+    return edit;
   }
 
   void list(FlexBox &parent, const std::string &label, std::vector<std::string> &items) {
