@@ -100,11 +100,16 @@ agentProcess.stderr.on('data', (chunk) => { agentErrors += chunk.toString(); });
 try {
   process.stdout.write('starting isolated documentation agent\n');
   await waitForAgent(cli, env, agentProcess, () => agentErrors);
+  const captureUiScene = async (scene, destination) => {
+    await run(gui, [], { env: { ...env, CYBERSNAPPER_UI_SCENE: scene, CYBERSNAPPER_UI_SCREENSHOT: destination } });
+    const compressed = await sharp(destination).png({ compressionLevel: 9 }).toBuffer();
+    await writeFile(destination, compressed);
+    return sharp(compressed).metadata();
+  };
   for (const scene of ['dashboard', 'capture', 'targets', 'review', 'history', 'schedules']) {
     const destination = path.join(outputRoot, `app-${scene}.png`);
     process.stdout.write(`capturing ${scene}\n`);
-    await run(gui, [], { env: { ...env, CYBERSNAPPER_UI_SCENE: scene, CYBERSNAPPER_UI_SCREENSHOT: destination } });
-    const metadata = await sharp(destination).metadata();
+    const metadata = await captureUiScene(scene, destination);
     if (metadata.width !== 1280 || metadata.height !== 800 || metadata.format !== 'png') {
       throw new Error(`Unexpected ${scene} screenshot: ${metadata.width}x${metadata.height} ${metadata.format}`);
     }
@@ -112,8 +117,7 @@ try {
   }
   const presentationUiDestination = path.join(outputRoot, 'app-presentation.png');
   process.stdout.write('capturing presentation settings\n');
-  await run(gui, [], { env: { ...env, CYBERSNAPPER_UI_SCENE: 'presentation', CYBERSNAPPER_UI_SCREENSHOT: presentationUiDestination } });
-  const presentationUiMetadata = await sharp(presentationUiDestination).metadata();
+  const presentationUiMetadata = await captureUiScene('presentation', presentationUiDestination);
   if (presentationUiMetadata.format !== 'png' || (presentationUiMetadata.width ?? 0) < 700 ||
       (presentationUiMetadata.height ?? 0) < 400 || (presentationUiMetadata.height ?? 0) > 560) {
     throw new Error(`Unexpected presentation UI screenshot: ${presentationUiMetadata.width}x${presentationUiMetadata.height} ${presentationUiMetadata.format}`);
