@@ -33,6 +33,7 @@ target_compile_definitions(cybersnapper_core PUBLIC
 if(APPLE)
   target_link_libraries(cybersnapper_core PRIVATE "-framework CoreFoundation")
 elseif(WIN32)
+  target_compile_definitions(cybersnapper_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(cybersnapper_core PRIVATE ws2_32 advapi32 shell32 bcrypt)
 endif()
 

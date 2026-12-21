@@ -877,6 +877,168 @@ CORE_TEST(dailySchedule) {
   CHECK_TIME(next, mustParseTime("2026-08-15T09:00:00Z"));
 }
 
+#if !defined(__APPLE__) && !defined(_WIN32)
+namespace {
+
+void checkZoneOffset(std::string_view zone, std::string_view timestamp, int offsetSeconds) {
+  const SysTime utc = mustParseTime(timestamp);
+  const auto local = TimeZone::utcToLocal(utc, zone);
+  CHECK_TRUE(local.has_value());
+  CHECK_TIME(TimeZone::localToUtc(*local, "UTC"), utc + std::chrono::seconds(offsetSeconds));
+  CHECK_TIME(TimeZone::localToUtc(*local, zone), utc);
+}
+
+// Minimal TZif block with a single standard type and no transitions.
+std::string fixedBlock(char version) {
+  std::string block = "TZif";
+  block.resize(44, '\0');
+  block[4] = version;
+  block[39] = 1; // typecnt
+  block[43] = 4; // charcnt
+  block.append(6, '\0');
+  block.append("STD", 4);
+  return block;
+}
+
+} // namespace
+
+CORE_TEST(tzifHistoricalAndModernOffsets) {
+  checkZoneOffset("America/New_York", "1969-04-27T06:59:59Z", -5 * 3600);
+  checkZoneOffset("America/New_York", "1969-04-27T07:00:00Z", -4 * 3600);
+  checkZoneOffset("America/New_York", "2006-03-15T12:00:00Z", -5 * 3600);
+  checkZoneOffset("America/New_York", "2007-03-15T12:00:00Z", -4 * 3600);
+  checkZoneOffset("Europe/Berlin", "2026-03-29T00:59:59Z", 3600);
+  checkZoneOffset("Europe/Berlin", "2026-03-29T01:00:00Z", 2 * 3600);
+  checkZoneOffset("Australia/Sydney", "2026-10-03T15:59:59Z", 10 * 3600);
+  checkZoneOffset("Australia/Sydney", "2026-10-03T16:00:00Z", 11 * 3600);
+  checkZoneOffset("Asia/Kolkata", "2026-07-15T21:00:00Z", 19800);
+}
+
+CORE_TEST(tzifFutureSeasonsAndSchedules) {
+  checkZoneOffset("America/New_York", "2045-01-15T12:00:00Z", -5 * 3600);
+  checkZoneOffset("America/New_York", "2045-07-15T12:00:00Z", -4 * 3600);
+  checkZoneOffset("Australia/Sydney", "2045-01-15T12:00:00Z", 11 * 3600);
+  checkZoneOffset("Australia/Sydney", "2045-07-15T12:00:00Z", 10 * 3600);
+  checkZoneOffset("Europe/Berlin", "2045-03-26T01:00:00Z", 2 * 3600);
+  checkZoneOffset("Asia/Kolkata", "2045-07-15T12:00:00Z", 19800);
+  CHECK_TIME(
+      Scheduler::nextOccurrence({{"type", "daily"}, {"time", "02:30"}, {"timeZone", "America/New_York"}},
+                                mustParseTime("2045-03-12T05:00:00Z")),
+      mustParseTime("2045-03-12T07:00:00Z"));
+  CHECK_TIME(TimeZone::localToUtc({2045, 11, 5, 1, 30, 0}, "America/New_York"),
+             mustParseTime("2045-11-05T05:30:00Z"));
+  CHECK_TIME(TimeZone::localToUtc({2045, 4, 2, 2, 30, 0}, "Australia/Sydney"),
+             mustParseTime("2045-04-01T15:30:00Z"));
+}
+
+CORE_TEST(tzifTransitionWidthsAndMalformedFiles) {
+  TemporaryDirectory temp;
+  ScopedEnvironment zoneDir("TZDIR", temp.string());
+  // Type 0 is DST (+1 hour), type 1 is standard (UTC). Before the first
+  // transition the first standard type applies, even with DST listed first.
+  const auto transitionBlock = [](char version, const std::string &stamp) {
+    auto block = fixedBlock(version).substr(0, 44);
+    block[35] = 1;
+    block[39] = 2;
+    block[43] = 8;
+    block += stamp;
+    block.push_back('\0');
+    block.append("\0\0\x0e\x10\1\0", 6);
+    block.append("\0\0\0\0\0\4", 6);
+    block.append("DST\0STD", 8);
+    return block;
+  };
+  const auto v1 = transitionBlock('\0', std::string(4, '\xff'));
+  CHECK_TRUE(writeTextFile(temp.path() / "Early", v1));
+  checkZoneOffset("Early", "1969-12-31T23:59:58Z", 0);
+  checkZoneOffset("Early", "1969-12-31T23:59:59Z", 3600);
+  const auto v4 = fixedBlock('4') + transitionBlock('4', std::string("\0\0\0\1\0\0\0\0", 8)) + "\n\n";
+  CHECK_TRUE(writeTextFile(temp.path() / "Late", v4));
+  checkZoneOffset("Late", "2106-02-07T06:28:15Z", 0);
+  checkZoneOffset("Late", "2106-02-07T06:28:16Z", 3600);
+
+  auto badIndex = v1;
+  badIndex[48] = 2;
+  CHECK_TRUE(writeTextFile(temp.path() / "BadIndex", badIndex));
+  CHECK_FALSE(TimeZone::isValidTimeZone("BadIndex"));
+  auto badCount = v1;
+  badCount[32] = '\xff';
+  CHECK_TRUE(writeTextFile(temp.path() / "BadCount", badCount));
+  CHECK_FALSE(TimeZone::isValidTimeZone("BadCount"));
+  CHECK_TRUE(writeTextFile(temp.path() / "Truncated", v4.substr(0, v4.size() - 3)));
+  CHECK_FALSE(TimeZone::isValidTimeZone("Truncated"));
+}
+
+CORE_TEST(tzifFooterRulesWithoutTransitions) {
+  TemporaryDirectory temp;
+  ScopedEnvironment zoneDir("TZDIR", temp.string());
+  const auto addZone = [&](const char *name, const char *footer) {
+    const auto block = fixedBlock('3');
+    CHECK_TRUE(writeTextFile(temp.path() / name, block + block + "\n" + footer + "\n"));
+  };
+  addZone("Quoted", "<+0530>-5:30");
+  checkZoneOffset("Quoted", "2045-01-01T00:00:00Z", 19800);
+  {
+    const auto root = temp.path() / "second";
+    const auto block = fixedBlock('2');
+    CHECK_TRUE(writeTextFile(root / "Quoted", block + block + "\nEST5EDT\n"));
+    ScopedEnvironment otherDir("TZDIR", Platform::toGenericUtf8(root));
+    checkZoneOffset("Quoted", "2045-07-15T12:00:00Z", -4 * 3600);
+    checkZoneOffset("Quoted", "2045-01-15T12:00:00Z", -5 * 3600);
+  }
+  checkZoneOffset("Quoted", "2045-07-15T12:00:00Z", 19800);
+  if (std::chrono::floor<std::chrono::days>(SysTime::max()) <
+      std::chrono::sys_days{std::chrono::year{9998} / 1 / 1}) {
+    CHECK_FALSE(TimeZone::localToUtc({9999, 1, 1}, "Quoted"));
+  }
+  addZone("Julian", "STD0DST-0:30:15,J60/0,J300/26");
+  addZone("Ordinal", "STD0DST,59/0,300/2");
+  checkZoneOffset("Julian", "2044-02-29T12:00:00Z", 0);
+  checkZoneOffset("Julian", "2044-03-01T00:00:00Z", 1815);
+  checkZoneOffset("Ordinal", "2044-02-29T12:00:00Z", 3600);
+  addZone("Extended", "STD0DST,J1/-2,J2/26");
+  checkZoneOffset("Extended", "2044-12-31T22:00:00Z", 3600);
+  checkZoneOffset("Extended", "2045-01-03T00:59:59Z", 3600);
+  checkZoneOffset("Extended", "2045-01-03T02:00:00Z", 0);
+  addZone("BadRule", "STD0DST,M13.1.0,M10.5.0");
+  CHECK_FALSE(TimeZone::isValidTimeZone("BadRule"));
+  addZone("LongGap", "STD0DST-4,J1/0,J200/0");
+  std::string error;
+  CHECK_FALSE(TimeZone::localToUtc({2045, 1, 1}, "LongGap", &error));
+  CHECK_CONTAINS(error, "does not exist");
+  CHECK_TIME(TimeZone::localToUtc({2045, 1, 1, 1}, "LongGap", &error),
+             mustParseTime("2045-01-01T00:00:00Z"));
+  CHECK_TRUE(error.empty());
+}
+
+CORE_TEST(tzifZonePathsAndEnumeration) {
+  TemporaryDirectory temp;
+  const auto root = temp.path() / "zones";
+  ScopedEnvironment zoneDir("TZDIR", Platform::toGenericUtf8(root));
+  const auto bytes = fixedBlock('\0');
+  CHECK_TRUE(writeTextFile(root / "America/Test", bytes));
+  CHECK_TRUE(writeTextFile(root / "posix/Test", bytes));
+  CHECK_TRUE(writeTextFile(root / "right/Test", bytes));
+  CHECK_TRUE(writeTextFile(root / "zone.tab", "metadata"));
+  CHECK_TRUE(writeTextFile(temp.path() / "outside", bytes));
+  std::filesystem::create_symlink("America/Test", root / "Alias");
+  std::filesystem::create_symlink("../outside", root / "Escape");
+  for (const auto *id :
+       {"", "../etc/passwd", "/etc/passwd", "America/../../UTC", "../outside", "America//Test",
+        "America/./Test", "America/Test/", "America\\Test", "America/\nTest", "Escape", "zone.tab"}) {
+    CHECK_FALSE(TimeZone::isValidTimeZone(id));
+  }
+  CHECK_FALSE(TimeZone::isValidTimeZone(std::string_view("Alias\0suffix", 12)));
+  CHECK_FALSE(TimeZone::utcToLocal(SysTime{}, "Escape"));
+  std::string error;
+  CHECK_FALSE(TimeZone::localToUtc({}, "Escape", &error));
+  CHECK_CONTAINS(error, "invalid");
+  CHECK_TRUE(TimeZone::isValidTimeZone("Alias"));
+  const std::vector<std::string> expected{"Alias", "America/Test", "UTC"};
+  CHECK_TRUE(TimeZone::availableTimeZones() == expected);
+}
+#endif
+
 CORE_TEST(weeklyMonthlyAndOnceSchedules) {
   const SysTime friday = mustParseTime("2026-08-14T18:00:00Z");
   CHECK_TIME(Scheduler::nextOccurrence(
