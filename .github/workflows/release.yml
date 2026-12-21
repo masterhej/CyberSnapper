@@ -4,22 +4,30 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing release tag to receive rebuilt packages (leave blank for a rehearsal)
+        description: Existing tag to stage as a verified draft (leave blank for a rehearsal)
         required: false
         type: string
-  release:
-    types: [published]
 
 permissions:
   contents: read
+
+# Never run two writers for the same draft concurrently. Publication is a
+# separate, explicit draft-to-public transition and does not trigger a build.
+concurrency:
+  group: native-release-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   browser-matrix:
     name: Browser matrix (Linux)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
           cache: npm
@@ -32,7 +40,7 @@ jobs:
         env:
           CYBERSNAPPER_REQUIRED_BROWSERS: chromium,firefox,webkit
         run: |
-          npm ci
+          npm ci --engine-strict
           npx playwright install --with-deps chromium firefox webkit
           npm run typecheck:worker
           npm run build:worker
@@ -60,12 +68,14 @@ jobs:
             appimagetool_sha256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
             runtime_sha256: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag || github.ref }}
+          persist-credentials: false
+          ref: ${{ github.sha }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
           architecture: ${{ matrix.node_arch }}
@@ -74,18 +84,18 @@ jobs:
       - name: Verify release version
         shell: bash
         env:
-          CYBERSNAPPER_RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+          CYBERSNAPPER_RELEASE_TAG: ${{ inputs.release_tag }}
         run: node scripts/check-release-version.mjs "$CYBERSNAPPER_RELEASE_TAG"
 
       - name: Install Linux build tools and native libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libsqlite3-dev libcurl4-openssl-dev pkg-config file desktop-file-utils
+          sudo apt-get install -y ninja-build libsqlite3-dev libcurl4-openssl-dev pkg-config file desktop-file-utils appstream zsync
 
       - name: Worker checks
         shell: bash
         run: |
-          npm ci
+          npm ci --engine-strict
           npx playwright install chromium
           if [ "${{ runner.os }}" = "Linux" ]; then
             npx playwright install firefox webkit
@@ -162,7 +172,7 @@ jobs:
             build/native/AppDir/usr/share/cybersnapper/browsers \
             build/native/smoke-state
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: CyberSnapper-linux-${{ matrix.arch }}
           path: release-assets/*
@@ -185,12 +195,14 @@ jobs:
             msvc_arch: amd64_arm64
             vcpkg_triplet: arm64-windows
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag || github.ref }}
+          persist-credentials: false
+          ref: ${{ github.sha }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
           architecture: ${{ matrix.node_arch }}
@@ -199,7 +211,7 @@ jobs:
       - name: Verify release version
         shell: bash
         env:
-          CYBERSNAPPER_RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+          CYBERSNAPPER_RELEASE_TAG: ${{ inputs.release_tag }}
         run: node scripts/check-release-version.mjs "$CYBERSNAPPER_RELEASE_TAG"
 
       - uses: ilammy/msvc-dev-cmd@v1
@@ -213,7 +225,7 @@ jobs:
       - name: Worker checks
         shell: bash
         run: |
-          npm ci
+          npm ci --engine-strict
           npx playwright install chromium
           npm run typecheck:worker
           npm run build:worker
@@ -248,6 +260,8 @@ jobs:
         shell: pwsh
         run: |
           cmake --install build/native --prefix stage --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/prune-worker-dependencies.mjs stage/bin/worker/node_modules
           $vcpkgBin = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/${{ matrix.vcpkg_triplet }}/bin"
           if (Test-Path $vcpkgBin) {
             Copy-Item "$vcpkgBin/*.dll" stage/bin/ -Force
@@ -283,7 +297,7 @@ jobs:
             stage\bin\browsers `
             build\native\smoke-state
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: CyberSnapper-windows-${{ matrix.arch }}
           path: release-assets/*
@@ -304,12 +318,14 @@ jobs:
             node_arch: arm64
             cmake_arch: arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag || github.ref }}
+          persist-credentials: false
+          ref: ${{ github.sha }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
           architecture: ${{ matrix.node_arch }}
@@ -318,13 +334,13 @@ jobs:
       - name: Verify release version
         shell: bash
         env:
-          CYBERSNAPPER_RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+          CYBERSNAPPER_RELEASE_TAG: ${{ inputs.release_tag }}
         run: node scripts/check-release-version.mjs "$CYBERSNAPPER_RELEASE_TAG"
 
       - name: Worker checks
         shell: bash
         run: |
-          npm ci
+          npm ci --engine-strict
           npx playwright install chromium
           npm run typecheck:worker
           npm run build:worker
@@ -376,6 +392,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake --install build/native --prefix stage --config Release
+          node scripts/prune-worker-dependencies.mjs stage/CyberSnapper.app/Contents/Resources/worker/node_modules
           codesign --force --deep --sign - stage/CyberSnapper.app
 
       - name: Build DMG and ZIP
@@ -399,42 +416,174 @@ jobs:
             stage/CyberSnapper.app/Contents/Resources/browsers \
             build/native/smoke-state
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: CyberSnapper-macos-${{ matrix.arch }}
           path: release-assets/*
           if-no-files-found: error
 
+  appimage-compatibility:
+    name: Verify AppImage runtime (${{ matrix.os }})
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: CyberSnapper-linux-x64
+          path: candidates
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Linux runtime tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libfuse2 libxkbcommon-x11-0 libgl1 libegl1 zsync binutils libc-bin xdotool imagemagick
+      - name: Install Chromium host dependencies
+        run: |
+          npm ci --engine-strict
+          npx playwright install-deps chromium
+      - name: Validate exact AppImage and update sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          image="candidates/CyberSnapper-linux-x64.AppImage"
+          chmod +x "$image"
+          channel=latest
+          case "$version" in *-*) channel="v$version" ;; esac
+          python3 scripts/check-appimage-update.py "$image" --expected-channel \
+            "gh-releases-zsync|Alex9001|CyberSnapper|$channel|CyberSnapper-linux-x64.AppImage.zsync"
+          xvfb-run -a python3 scripts/check-linux-appimage.py "$image" \
+            --evidence build/linux-evidence
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: appimage-runtime-evidence-${{ matrix.os }}
+          path: build/linux-evidence/
+
+
+  appimage-catalog:
+    name: Verify upstream AppImage catalog compatibility
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      DISPLAY: ':99'
+      IS_PULLREQUEST: 'true'
+      STRICT: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: CyberSnapper-linux-x64
+          path: candidates
+      - name: Record candidate identity
+        run: sha256sum candidates/*.AppImage > candidate-sha256.txt
+      - name: Check out pinned upstream catalog worker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: AppImage/appimage.github.io
+          ref: f1249e9e1ff840dd53a6218aec3451ebd6bf476d
+          path: catalog
+      - name: Install upstream worker dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sudo imagemagick libasound2-dev pulseaudio-utils alsa-utils alsa-oss libjack0 desktop-file-utils xmlstarlet xsel xterm xvfb icewm x11-utils x11-apps netpbm xdotool libgl1-mesa-dri libgl1-mesa-dev mesa-utils libosmesa6 libsdl1.2-dev libsdl2-2.0-0 fonts-wqy-microhei libfile-mimeinfo-perl tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-ara tesseract-ocr-rus tesseract-ocr-ell libfuse2 stalonetray libxcb-cursor0 libxkbcommon-x11-0 libopengl0
+          cd catalog
+          bash code/fetch-deps.sh
+          cp -a deps/. .
+          sudo bash code/prep-dummy-soundcard.sh
+          sudo gem install dupervisor -v 1.0.5
+          sudo npm install -g asar
+      - name: Run unmodified catalog worker against candidate bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory candidates > server.log 2>&1 &
+          Xvfb :99 -screen 0 800x600x24 > xvfb.log 2>&1 &
+          mkdir -p "$HOME/.icewm"
+          echo 'ShowTaskBar = 0' > "$HOME/.icewm/preferences"
+          sleep 2
+          cd catalog
+          echo "http://127.0.0.1:8765/CyberSnapper-linux-x64.AppImage" > data/CyberSnapper
+          timeout --kill-after=30 600 bash -e code/worker.sh "$PWD/data/CyberSnapper" 2>&1 | tee ../catalog.log
+          cmp BeingTested.AppImage "../candidates/CyberSnapper-linux-x64.AppImage"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: appimage-catalog-evidence
+          path: |
+            catalog.log
+            candidate-sha256.txt
+            catalog/database/CyberSnapper/
+            catalog/failure-screens/
+            server.log
+            xvfb.log
+
   publish:
-    name: Assemble and publish
-    needs: [linux, windows, macos]
-    if: github.event_name == 'release' || inputs.release_tag != ''
+    name: Assemble, verify, and optionally stage draft
+    needs: [linux, windows, macos, appimage-compatibility, appimage-catalog]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: artifacts
+          pattern: CyberSnapper-*
           merge-multiple: true
 
-      - name: Create SHA-256 checksums
-        shell: bash
-        run: (cd artifacts && sha256sum -- * > SHA256SUMS.txt)
+      - name: Verify complete package set and create SHA-256 checksums
+        run: python3 scripts/check-release-assets.py artifacts
 
-      - name: Attest package provenance
-        uses: actions/attest-build-provenance@v2
+      - name: Preserve verified release rehearsal
+        if: inputs.release_tag == ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          subject-path: artifacts/*
+          name: CyberSnapper-release-rehearsal
+          path: artifacts/*
+          if-no-files-found: error
 
-      - name: Publish packages to release
-        shell: bash
+      - name: Verify exact tag and draft before attesting
+        if: inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          tag="${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}"
-          gh release upload "$tag" artifacts/* --clobber
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: python3 scripts/stage-draft-release.py artifacts --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --check-only
+
+      - name: Attest package provenance
+        if: inputs.release_tag != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/*
+
+      - name: Stage complete verified draft without replacing assets
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: python3 scripts/stage-draft-release.py artifacts --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"

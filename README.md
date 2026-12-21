@@ -27,9 +27,15 @@ CyberSnapper is a local-first, cross-platform website screenshot tool for design
 
 The finished files are normal PNG, WebP, AVIF, or PDF files in a portable folder you control. It is not a web UI wrapped in a desktop shell: the interface is a native C++20 Nuski desktop application, and a private Playwright worker exists only to render and capture your pages.
 
+## Agency portfolio demo
+
+[Watch the 14-second portfolio demo](docs/media/cybersnapper-agency-portfolio-14s.mp4): from client URLs to matching desktop, tablet and phone images.
+
+[Video provenance and music license](docs/media/README.md).
+
 ## Download
 
-CyberSnapper 2.4.1 makes Capture more comfortable on shorter screens, removes scrollbar-gutter white strips, and omits identical dark output files when capturing both themes. Every package bundles the native application, Node runtime, capture worker, and Chromium. Firefox and WebKit can be installed on demand from Settings with visible progress and launch verification. See the [2.4.1 release notes](docs/releases/v2.4.1.md) and [latest published release](https://github.com/Alex9001/CyberSnapper/releases/latest) for downloads.
+CyberSnapper 2.5.0 replaces Qt 6 with the native C++20 **Nuski** UI framework (zero Qt runtime libraries), adds native Linux D-Bus system tray and desktop notifications, updates to `GPL-3.0-only`, and refreshes the interface with tactile controls and framed dialogs. Every package bundles the native application, Node runtime, capture worker, and Chromium. Firefox and WebKit can be installed on demand from Settings with visible progress and launch verification. See the [2.5.0 release notes](docs/releases/v2.5.0.md) and [latest published release](https://github.com/Alex9001/CyberSnapper/releases/latest) for downloads.
 
 | Platform | Recommended | Portable archive |
 | --- | --- | --- |
@@ -39,6 +45,8 @@ CyberSnapper 2.4.1 makes Capture more comfortable on shorter screens, removes sc
 | Windows · arm64 | [Setup](https://github.com/Alex9001/CyberSnapper/releases/latest/download/CyberSnapper-windows-arm64-setup.exe) | [ZIP](https://github.com/Alex9001/CyberSnapper/releases/latest/download/CyberSnapper-windows-arm64-portable.zip) |
 | Linux · x64 | [AppImage](https://github.com/Alex9001/CyberSnapper/releases/latest/download/CyberSnapper-linux-x64.AppImage) | [tar.gz](https://github.com/Alex9001/CyberSnapper/releases/latest/download/CyberSnapper-linux-x64.tar.gz) |
 | Linux · arm64 | [AppImage](https://github.com/Alex9001/CyberSnapper/releases/latest/download/CyberSnapper-linux-arm64.AppImage) | [tar.gz](https://github.com/Alex9001/CyberSnapper/releases/latest/download/CyberSnapper-linux-arm64.tar.gz) |
+
+Linux AppImages from 2.4.2 onward support external AppImageUpdate-compatible tools. Close CyberSnapper before updating; stable builds follow the architecture-specific latest release. Older images need a one-time manual download of 2.4.2 or newer. See the [AppImage update and catalog notes](docs/PACKAGING.md#appimage-updates-and-catalog-submission).
 
 Every release includes SHA-256 checksums and GitHub build-provenance attestations. macOS application bundles are ad-hoc signed but not notarized; Windows installers and Linux packages are currently unsigned. See the [packaging notes](docs/BUILDING.md#packages).
 
@@ -94,6 +102,8 @@ The application and output images above are generated automatically by `npm run 
 
 The Dashboard and Schedules pages summarize background activity for people who use those optional workflows; neither is required to capture a portfolio.
 
+The native application screenshots were refreshed for 2.5.0 directly from the headless Nuski software renderer using the repository-owned demonstration project data. [Screenshot provenance](docs/SCREENSHOTS.md).
+
 The screenshots above are generated automatically from a deterministic project built around committed captures of the public CYBER BRAND homepage. `npm run screenshots:docs` never contacts the live site. Run `npm run screenshots:sources` only when intentionally refreshing those source captures, then regenerate the docs after building the native test targets.
 
 ## How it fits together
@@ -117,7 +127,7 @@ Read the deeper guides:
 
 ## Build from source
 
-You need CMake 3.24+, a C++20 compiler, SQLite3, libcurl, Node.js 20+, and npm. CMake resolves Nuski from `-DCYBERSNAPPER_NUSKI_DIR`, a sibling `../nuski` checkout, an installed package, or `FetchContent`.
+You need CMake 3.24+, a C++20 compiler, SQLite3, libcurl, Node.js 20.9.0+, and npm. CMake resolves Nuski from `-DCYBERSNAPPER_NUSKI_DIR`, a sibling `../nuski` checkout, an installed package, or `FetchContent`.
 
 ```bash
 npm install

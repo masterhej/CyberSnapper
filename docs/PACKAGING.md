@@ -1,14 +1,15 @@
 # Packaging and publishing
 
 This document describes *how* CyberSnapper's release packages are built and
-published. For the step-by-step release *process* (rehearse → tag → publish →
-verify), see [RELEASE.md](../RELEASE.md). For local builds and the install
+published. For the step-by-step release *process* (rehearse → tag → stage →
+publish → verify), see [RELEASE.md](../RELEASE.md). For local builds and the install
 tree, see [BUILDING.md](BUILDING.md).
 
 Everything runs in one workflow: `.github/workflows/release.yml` ("Native
 Release"). Each package is produced on a GitHub Actions runner for its target
-platform, smoke-tested end to end, then attached to the GitHub release together
-with checksums and provenance attestations.
+platform, smoke-tested end to end, then staged on a draft GitHub release together
+with checksums and provenance attestations. Publication is a separate explicit
+action after the complete draft passes verification.
 
 ## Package matrix
 
@@ -27,32 +28,37 @@ Asset names follow `CyberSnapper-<platform>-<arch>.<ext>`, for example
 
 ## Workflow shape
 
-The workflow has three platform jobs plus a publish job:
+The workflow has native package jobs and independent validation gates:
 
 - `linux` — matrix over x64 and arm64.
 - `windows` — matrix over x64 and arm64.
 - `macos` — matrix over x64 and arm64.
-- `publish` — `needs` all three jobs; runs only when a release tag is involved.
+- `appimage-compatibility` — audits the exact x64 AppImage and opens its GUI on Ubuntu 22.04 and 24.04 on a clean Linux runtime.
+- `appimage-catalog` — runs the pinned upstream AppImageHub worker on the exact x64 candidate.
+- `publish` — waits for every package and compatibility gate, validates the complete asset set, then preserves a rehearsal bundle or stages an attested draft.
 
-Triggers:
+Trigger:
 
-- `release: [published]` — builds from the published release tag and attaches
-  the packages to that release. This is the normal publication path.
-- `workflow_dispatch` with an optional `release_tag` input — a blank tag is a
-  *rehearsal* (packages are uploaded as workflow artifacts, no release is
-  touched); a nonblank tag is the *recovery* path for rebuilding and
-  re-attaching an existing release.
+- `workflow_dispatch` with an optional `release_tag` input. A blank tag is a
+  rehearsal: packages are uploaded as workflow artifacts, no release is touched.
+- A nonblank tag stages packages on a draft only. Dispatch at that exact tag,
+  for example `gh workflow run release.yml --ref v2.4.2 -f release_tag=v2.4.2`.
+  The final job rejects a mismatched workflow ref, commit, tag, or version.
+- There is no `release: published` trigger. Publishing an already verified draft
+  neither rebuilds nor overwrites its assets.
 
-The `checkout` step selects `ref` from the release tag, the dispatch tag, or
-the branch — in that order. The workflow definition itself is loaded from the
-dispatched branch, while the built source comes from the selected ref.
+Every candidate checkout uses `github.sha`, including the independent runtime,
+catalog, and assembly gates. The catalog worker retains its separate pinned
+upstream commit. Staging runs for one tag are serialized without canceling an
+active run. Maintainers must wait for successful staging before publishing;
+GitHub has no atomic "upload only if still draft" operation.
 
 ## Common build steps
 
 Every platform job starts with the same sequence:
 
 1. **Version gate** — `scripts/check-release-version.mjs` asserts that
-   `package.json` and `CMakeLists.txt` declare the same version, and that any
+   `package.json`, `package-lock.json`, `CMakeLists.txt`, desktop metadata, AppStream, and the website declare the same version, and that any
    requested tag equals `v<version>`. A tag/source mismatch fails the job
    before anything is built.
 2. **Native dependencies** — `SQLite3`, `libcurl`, and the C++20 Nuski UI framework (resolved locally or fetched automatically by CMake).
@@ -67,6 +73,8 @@ Every platform job starts with the same sequence:
 6. **Build and test** — CMake configure/build plus `ctest`.
 7. **Production dependencies** — `npm prune --omit=dev` trims the worker
    `node_modules` before install.
+
+After CMake copies dependencies into the release install tree, `scripts/prune-worker-dependencies.mjs` retains only its matching native Sharp/libvips variants (Windows bundles libvips in Sharp), preserves the optional WASM fallback, and verifies that the native module itself loads. PNG and AVIF round-trips must succeed from the staged tree, without resolving modules from the source checkout. This prevents npm optional dependencies for another architecture or libc from entering a release.
 
 The CMake install rules then lay out the application, agent, CLI, worker
 bundle, worker dependencies, Node runtime, and browser cache. Two rules carry
@@ -85,7 +93,7 @@ package:
 3. `linuxdeploy` bundles native shared dependencies (`libsqlite3`, `libcurl`)
    into `AppDir/`.
 4. `appimagetool` with a pinned type-2 runtime turns `AppDir/` into the
-   `.AppImage`.
+   `.AppImage` with architecture-specific update information and a matching `.zsync` file. Header, content hash, block table, and full offline zsync reconstruction must validate.
 5. The portable archive is `tar -czf` of `AppDir/usr/`.
 
 The script also guards the result: required files must exist, every binary must
@@ -156,16 +164,27 @@ The worker, Node, and browser locations are injected through
 Because this step runs before `upload-artifact`, a package that cannot actually
 launch Chromium never reaches the release.
 
-## Publishing
+## Draft staging and publication
 
 When all platform jobs succeed and a release tag is in play, the `publish` job:
 
-1. Downloads all uploaded artifacts (merged into one directory).
-2. Writes `SHA256SUMS.txt` from every asset.
-3. Records a GitHub/Sigstore build-provenance attestation over the artifacts.
-4. Uploads everything to the release with
-   `gh release upload "$tag" artifacts/* --clobber`. The job has no checkout,
-   so it sets `GH_REPO` to point `gh` at the repository explicitly.
+1. Downloads the exact run's platform artifacts into one directory.
+2. Requires exactly twelve nonempty native packages plus two matching AppImage
+   zsync sidecars, then writes `SHA256SUMS.txt` from all fourteen assets.
+3. Verifies the exact dispatch ref/commit, source version, tag target, local
+   checksums and sidecars, and any existing draft assets before attesting.
+4. Records GitHub/Sigstore build-provenance attestations over all fifteen files.
+5. Runs `scripts/stage-draft-release.py` with the same tag and commit. The helper
+   creates or resumes a draft, uploads only missing files without `--clobber`,
+   and checks every remote name, state, size, and SHA-256 digest. It rechecks
+   draft status before each upload and after verification. It refuses published
+   releases, conflicting/incomplete assets, and a moved tag.
+
+The job retains its existing `contents: write`, `id-token: write`, and
+`attestations: write` permissions; it needs no additional secret or token scope.
+Nothing in the workflow publishes a release. A maintainer explicitly changes
+only the verified draft's publication state after the run succeeds; the same
+attested bytes then become public. See [RELEASE.md](../RELEASE.md).
 
 ## Signing
 
@@ -177,8 +196,27 @@ download. No paid signing identity is required.
 
 ## Recovery
 
-If a package job fails after a tag is already published, re-dispatch the
-workflow with the same nonblank `release_tag`; the build jobs check out that
-tag and the publish job re-attaches with `--clobber`. Do not move a published
-`v*` tag — ship a new patch version if tagged source needs a code change. See
-the Recovery section of [RELEASE.md](../RELEASE.md) for the full policy.
+Resume a failed draft-staging job within the same run to reuse its exact retained
+artifacts. Matching files are skipped; missing files are uploaded. A conflicting
+or incomplete remote asset fails safely without deletion, so any cleanup needs
+explicit review. Do not rerun packaging and assume its bytes will be identical,
+and do not publish while staging is active. Published assets cannot be changed
+by this workflow; use a new patch version for a defective public release. Never
+move a published `v*` tag. See [RELEASE.md](../RELEASE.md) for the full policy.
+
+## AppImage updates and catalog submission
+
+Each AppImage embeds `gh-releases-zsync|Alex9001|CyberSnapper|latest|CyberSnapper-linux-<arch>.AppImage.zsync`, where `<arch>` is `x64` or `arm64`. The exact architecture-specific filename keeps external updaters from switching architectures. Prerelease packaging uses its exact version tag instead of the stable `latest` channel. The adjacent sidecar names the AppImage by basename, so both files can move together between staging and GitHub Releases. Checksums and provenance include the sidecars.
+
+Use an AppImageUpdate-compatible external tool with CyberSnapper closed. The application does not silently update itself. Images older than 2.4.2 lack update information and need a one-time manual upgrade.
+
+The catalog-facing desktop entry has `Name=CyberSnapper`, its installed icon, and `X-AppImage-Version`. The AppStream source is installed as `net.cyberbrand.CyberSnapper.appdata.xml`, a filename understood by the upstream worker; the schema remains compatible with Ubuntu 22.04.
+
+The release rehearsal downloads the just-built x64 artifact and serves those exact bytes to the unmodified, pinned catalog worker. It preserves startup/catalog screenshots, logs, and candidate hashes separately from release assets. This test does not submit or imply acceptance into the catalog.
+
+After the public release and downloaded update sidecars pass verification, submit one file to [AppImage/appimage.github.io](https://github.com/AppImage/appimage.github.io):
+
+- Path: `data/CyberSnapper`
+- Sole line: `https://github.com/Alex9001/CyberSnapper`
+
+Confirm no entry or open duplicate submission exists first. The upstream PR must pass its own checks and maintainer review before calling CyberSnapper listed.

@@ -9,3 +9,4 @@ Terminal=false
 Categories=Graphics;Development;
 Keywords=Screenshot;Website;Portfolio;Mockup;Responsive;Browser;
 StartupNotify=true
+X-AppImage-Version=2.5.0
