@@ -1,5 +1,5 @@
-const repository = 'https://github.com/Alex9001/CyberSnapper';
-const api = 'https://api.github.com/repos/Alex9001/CyberSnapper/releases';
+const repository = 'https://github.com/masterhej/CyberSnapper';
+const api = 'https://api.github.com/repos/masterhej/CyberSnapper/releases';
 
 const navToggle = document.querySelector('.nav-toggle');
 const navLinks = document.querySelector('.nav-links');
@@ -42,10 +42,15 @@ lightbox?.addEventListener('click', (event) => {
   if (event.target === lightbox || event.target === lightboxStage) lightbox.close();
 });
 
-function preferredAsset() {
+async function preferredAsset() {
   const platform = navigator.userAgentData?.platform || navigator.platform || '';
-  const value = `${platform} ${navigator.userAgent}`.toLowerCase();
-  const arm64 = /(?:arm64|aarch64)/.test(value);
+  let arch = '';
+  try {
+    const hints = await navigator.userAgentData?.getHighEntropyValues?.(['architecture']);
+    arch = hints?.architecture || '';
+  } catch { /* ignore */ }
+  const value = `${platform} ${arch} ${navigator.userAgent}`.toLowerCase();
+  const arm64 = /(?:arm|aarch64)/.test(value);
   if (value.includes('win')) return `CyberSnapper-windows-${arm64 ? 'arm64' : 'x64'}-setup.exe`;
   if (value.includes('linux')) return `CyberSnapper-linux-${arm64 ? 'arm64' : 'x64'}.AppImage`;
   if (value.includes('mac')) {
@@ -76,12 +81,20 @@ async function resolveRelease() {
         link.title = 'This package is not attached to the latest release';
       }
     });
-    const preferred = assets.get(preferredAsset());
+    const preferred = assets.get(await preferredAsset());
     if (hero) {
       hero.href = preferred || '#download';
       hero.textContent = preferred ? `Download ${release.tag_name}` : 'Choose your download';
     }
-    if (status) status.textContent = `${release.name || release.tag_name} is the latest stable release.`;
+    if (status) {
+      status.textContent = '';
+      status.append(`${release.name || release.tag_name} is the latest stable release — `);
+      const notes = document.createElement('a');
+      notes.className = 'text-link';
+      notes.href = release.html_url;
+      notes.textContent = 'release notes & SHA256SUMS.txt';
+      status.append(notes, '.');
+    }
   } catch (error) {
     links.forEach((link) => { link.href = `${repository}/releases`; link.classList.add('is-unavailable'); });
     if (hero) hero.href = `${repository}/releases`;
