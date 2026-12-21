@@ -35,7 +35,7 @@ if(_cybersnapper_nuski_dir AND EXISTS "${_cybersnapper_nuski_dir}/CMakeLists.txt
   set(NUSKI_INSTALL OFF CACHE BOOL "" FORCE)
   add_subdirectory("${_cybersnapper_nuski_dir}" "${CMAKE_BINARY_DIR}/_deps/nuski-build" EXCLUDE_FROM_ALL)
 else()
-  find_package(Nuski QUIET COMPONENTS core gfx window gpu ui canvas agent)
+  find_package(Nuski QUIET COMPONENTS core gfx window gpu ui canvas agent desktop)
   if(NOT Nuski_FOUND)
     message(STATUS "CyberSnapper: fetching Nuski from ${CYBERSNAPPER_NUSKI_GIT_REPOSITORY} (${CYBERSNAPPER_NUSKI_GIT_TAG})")
     include(FetchContent)

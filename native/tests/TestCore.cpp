@@ -16,6 +16,7 @@
 #include "core/SubscriptionRefresher.h"
 #include "core/TimeUtil.h"
 
+#include <nuski/core/crypto.h>
 #include <nuski/core/event_loop.h>
 #include <nuski/core/fs.h>
 
@@ -527,6 +528,29 @@ void expectOwnerOnlyFile(const std::filesystem::path &path, const char *file, in
   const Registrar registrar_##testName(#testName, &testName); \
   } \
   void testName()
+
+CORE_TEST(base64UrlEncoding) {
+  constexpr std::uint8_t text[] = {'f', 'o', 'o'};
+  constexpr std::uint8_t binary[] = {0xfb, 0xff, 0xfe};
+  CHECK_TRUE(Platform::base64UrlEncode(nullptr, 0).empty());
+  CHECK_TRUE(Platform::base64UrlEncode(text, 0).empty());
+  CHECK_EQ(Platform::base64UrlEncode(text, 1), std::string("Zg"));
+  CHECK_EQ(Platform::base64UrlEncode(text, 2), std::string("Zm8"));
+  CHECK_EQ(Platform::base64UrlEncode(text, 3), std::string("Zm9v"));
+  CHECK_EQ(Platform::base64UrlEncode(binary, 3), std::string("-__-"));
+}
+
+CORE_TEST(desktopUrlValidation) {
+  for (const auto *url : {"", "file:///etc/passwd", "javascript:alert(1)", "https://example.com/a b",
+                          "http://example.com/\t", "https://example.com/\n"}) {
+    std::string error;
+    CHECK_FALSE(Platform::openDesktopUrl(url, &error));
+    CHECK_EQ(error, std::string("Only explicit http and https URLs can be opened"));
+  }
+  std::string pathError;
+  CHECK_FALSE(Platform::openDesktopPath({}, &pathError));
+  CHECK_EQ(pathError, std::string("The target path is empty"));
+}
 
 CORE_TEST(profileNormalization) {
   CHECK_EQ(defaultProfile().colorScheme, std::string("light"));

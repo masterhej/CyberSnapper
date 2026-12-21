@@ -2,6 +2,7 @@
 
 #include "core/PlatformUtil.h"
 
+#include <nuski/core/crypto.h>
 #include <nuski/core/fs.h>
 
 #include <cerrno>

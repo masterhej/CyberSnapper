@@ -1,18 +1,3 @@
-set(CYBERSNAPPER_LOGO_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/gui/LogoAsset.h")
-add_custom_command(
-  OUTPUT "${CYBERSNAPPER_LOGO_HEADER}"
-  COMMAND ${CMAKE_COMMAND}
-    "-DINPUT_FILE=${CMAKE_SOURCE_DIR}/assets/cybersnapper-512.png"
-    "-DOUTPUT_FILE=${CYBERSNAPPER_LOGO_HEADER}"
-    "-DSYMBOL_NAME=kLogoPng"
-    -P "${CMAKE_SOURCE_DIR}/scripts/embed-binary-header.cmake"
-  DEPENDS
-    "${CMAKE_SOURCE_DIR}/assets/cybersnapper-512.png"
-    "${CMAKE_SOURCE_DIR}/scripts/embed-binary-header.cmake"
-  COMMENT "Generating embedded CyberSnapper logo header"
-  VERBATIM
-)
-
 set(CYBERSNAPPER_GUI_LIB_SOURCES
   src/gui/Theme.cpp
   src/gui/AgentClient.cpp
@@ -32,10 +17,10 @@ set(CYBERSNAPPER_GUI_LIB_SOURCES
   src/gui/dialogs/ProfileManagerDialog.cpp
   src/gui/dialogs/ScheduleEditorDialog.cpp
   src/gui/dialogs/AuxDialogs.cpp
-  "${CYBERSNAPPER_LOGO_HEADER}"
 )
 
 add_library(cybersnapper_gui STATIC ${CYBERSNAPPER_GUI_LIB_SOURCES})
+add_dependencies(cybersnapper_gui cybersnapper_logo)
 target_include_directories(cybersnapper_gui
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

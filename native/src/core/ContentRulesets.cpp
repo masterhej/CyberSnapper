@@ -4,7 +4,7 @@
 #include "core/PlatformUtil.h"
 #include "core/ProjectStore.h"
 
-#include <nuski/core/fs.h>
+#include <nuski/core/crypto.h>
 
 #include <algorithm>
 #include <string_view>

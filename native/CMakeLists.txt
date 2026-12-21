@@ -24,7 +24,7 @@ add_library(cybersnapper_core STATIC ${CYBERSNAPPER_CORE_SOURCES})
 target_include_directories(cybersnapper_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cybersnapper_core
   PUBLIC Nuski::core
-  PRIVATE ${CYBERSNAPPER_SQLITE_TARGET} CURL::libcurl
+  PRIVATE Nuski::desktop ${CYBERSNAPPER_SQLITE_TARGET} CURL::libcurl
 )
 target_compile_definitions(cybersnapper_core PUBLIC
   CYBERSNAPPER_VERSION="${PROJECT_VERSION}"
@@ -51,6 +51,22 @@ else()
   target_include_directories(cybersnapper_core PRIVATE ${CPP_HTTPLIB_INCLUDE_DIR})
 endif()
 
+set(CYBERSNAPPER_LOGO_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/gui/LogoAsset.h")
+add_custom_command(
+  OUTPUT "${CYBERSNAPPER_LOGO_HEADER}"
+  COMMAND ${CMAKE_COMMAND}
+    "-DINPUT_FILE=${CMAKE_SOURCE_DIR}/assets/cybersnapper-512.png"
+    "-DOUTPUT_FILE=${CYBERSNAPPER_LOGO_HEADER}"
+    "-DSYMBOL_NAME=kLogoPng"
+    -P "${CMAKE_SOURCE_DIR}/scripts/embed-binary-header.cmake"
+  DEPENDS
+    "${CMAKE_SOURCE_DIR}/assets/cybersnapper-512.png"
+    "${CMAKE_SOURCE_DIR}/scripts/embed-binary-header.cmake"
+  COMMENT "Generating embedded CyberSnapper logo header"
+  VERBATIM
+)
+add_custom_target(cybersnapper_logo DEPENDS "${CYBERSNAPPER_LOGO_HEADER}")
+
 set(CYBERSNAPPER_AGENT_SOURCES
   src/agent/main.cpp
   src/agent/PlatformTray.cpp
@@ -60,9 +76,11 @@ if(APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agent/PlatformTrayMac.mm")
 endif()
 
 add_executable(cybersnapper-agent ${CYBERSNAPPER_AGENT_SOURCES})
-target_link_libraries(cybersnapper-agent PRIVATE cybersnapper_core)
+add_dependencies(cybersnapper-agent cybersnapper_logo)
+target_include_directories(cybersnapper-agent PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(cybersnapper-agent PRIVATE cybersnapper_core Nuski::desktop Nuski::gfx)
 if(WIN32)
-  target_link_libraries(cybersnapper-agent PRIVATE user32 shell32)
+  target_link_libraries(cybersnapper-agent PRIVATE user32 shell32 gdi32)
 elseif(APPLE)
   target_link_libraries(cybersnapper-agent PRIVATE "-framework Cocoa")
 endif()
