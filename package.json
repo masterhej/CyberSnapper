@@ -35,7 +35,7 @@
     "type": "git",
     "url": "git+https://github.com/Alex9001/CyberSnapper.git"
   },
-  "homepage": "https://alex9001.github.io/CyberSnapper/",
+  "homepage": "https://masterhej.github.io/CyberSnapper/",
   "bugs": "https://github.com/Alex9001/CyberSnapper/issues",
   "dependencies": {
     "@ghostery/adblocker": "^2.18.2",

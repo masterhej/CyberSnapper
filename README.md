@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="https://alex9001.github.io/CyberSnapper/"><strong>Explore the website</strong></a>
+    <a href="https://masterhej.github.io/CyberSnapper/"><strong>Explore the website</strong></a>
     ·
     <a href="https://github.com/Alex9001/CyberSnapper/releases/latest"><strong>Download CyberSnapper</strong></a>
     ·
