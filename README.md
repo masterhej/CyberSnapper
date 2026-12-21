@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/Alex9001/CyberSnapper/actions/workflows/ci.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/Alex9001/CyberSnapper/ci.yml?branch=master&style=for-the-badge&logo=githubactions&logoColor=white&label=Build"></a>
     <a href="https://github.com/Alex9001/CyberSnapper/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Alex9001/CyberSnapper?style=for-the-badge&color=19bce8"></a>
-    <a href="LICENSE"><img alt="ISC license" src="https://img.shields.io/badge/license-ISC-8b65ff?style=for-the-badge"></a>
+    <a href="LICENSE"><img alt="GPL-3.0-only license" src="https://img.shields.io/badge/license-GPL--3.0--only-8b65ff?style=for-the-badge"></a>
   </p>
 
   <p>
@@ -25,11 +25,11 @@
 
 CyberSnapper is a local-first, cross-platform website screenshot tool for designers and developers who need polished portfolio images and device mockups of their work. Give it one project or an entire portfolio, choose the exact desktop, tablet, and mobile views, and create a consistent set of full-page, viewport, or element screenshots in one run.
 
-The finished files are normal PNG, WebP, AVIF, or PDF files in a portable folder you control. It is not a web UI wrapped in a desktop shell: the interface is native Qt Widgets, and a private Playwright worker exists only to render and capture your pages.
+The finished files are normal PNG, WebP, AVIF, or PDF files in a portable folder you control. It is not a web UI wrapped in a desktop shell: the interface is a native C++20 Nuski desktop application, and a private Playwright worker exists only to render and capture your pages.
 
 ## Download
 
-CyberSnapper 2.4.1 makes Capture more comfortable on shorter screens, removes scrollbar-gutter white strips, and omits identical dark output files when capturing both themes. Every package bundles the application, Qt runtime, Node runtime, capture worker, and Chromium. Firefox and WebKit can be installed on demand from Settings with visible progress and launch verification. See the [2.4.1 release notes](docs/releases/v2.4.1.md) and [latest published release](https://github.com/Alex9001/CyberSnapper/releases/latest) for downloads.
+CyberSnapper 2.4.1 makes Capture more comfortable on shorter screens, removes scrollbar-gutter white strips, and omits identical dark output files when capturing both themes. Every package bundles the native application, Node runtime, capture worker, and Chromium. Firefox and WebKit can be installed on demand from Settings with visible progress and launch verification. See the [2.4.1 release notes](docs/releases/v2.4.1.md) and [latest published release](https://github.com/Alex9001/CyberSnapper/releases/latest) for downloads.
 
 | Platform | Recommended | Portable archive |
 | --- | --- | --- |
@@ -78,7 +78,7 @@ These are the actual eight explicit frame choices, demonstrated with real light 
 | The complete profile editor makes every choice explicit and explains automatic framing. | This 16:9 Aurora scene and browser frame came directly from the production renderer. |
 | ![CyberSnapper Presentation profile settings](docs/images/app-presentation.png) | ![CYBER BRAND Darkweb capture on an Aurora scene with a dark browser frame](docs/images/portfolio-aurora-browser.png) |
 
-The application and output images above are generated automatically by `npm run screenshots:docs`, using the same Qt interface and Sharp renderer that ship with CyberSnapper. The committed CYBER BRAND source captures keep normal docs and CI builds offline and deterministic; maintainers can explicitly refresh them from the live site with `npm run screenshots:sources`.
+The application and output images above are generated automatically by `npm run screenshots:docs`, using the same native Nuski interface and Sharp renderer that ship with CyberSnapper. The committed CYBER BRAND source captures keep normal docs and CI builds offline and deterministic; maintainers can explicitly refresh them from the live site with `npm run screenshots:sources`.
 
 ## The portfolio capture workflow
 
@@ -99,7 +99,7 @@ The screenshots above are generated automatically from a deterministic project b
 ## How it fits together
 
 ```text
-Native Qt GUI ─┐
+Native Nuski GUI ┐
 CLI ───────────┼── private framed JSON RPC ── Agent ── portable SQLite project
 REST v1 ───────┘                                │         captures / baselines / diffs
                                                ├── scheduler + durable job queue
@@ -117,7 +117,7 @@ Read the deeper guides:
 
 ## Build from source
 
-You need CMake 3.24+, a C++20 compiler, Qt 6.8+ (`Core`, `Gui`, `Widgets`, `Network`, `Sql`, `Svg`, and `Test`), Node.js 20+, and npm.
+You need CMake 3.24+, a C++20 compiler, SQLite3, libcurl, Node.js 20+, and npm. CMake resolves Nuski from `-DCYBERSNAPPER_NUSKI_DIR`, a sibling `../nuski` checkout, an installed package, or `FetchContent`.
 
 ```bash
 npm install
@@ -192,4 +192,4 @@ If CyberSnapper improves your portfolio workflow, [star the repository](https://
 
 ## License
 
-CyberSnapper is open source under the [ISC license](LICENSE). Qt, Playwright, Chromium, and other packaged dependencies retain their own licenses.
+CyberSnapper is open source under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). Nuski, Unicode data, SQLite3, libcurl, cpp-httplib, Playwright, Chromium, and other packaged dependencies retain their own licenses; see [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md).

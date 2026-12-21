@@ -55,7 +55,7 @@ Every platform job starts with the same sequence:
    `package.json` and `CMakeLists.txt` declare the same version, and that any
    requested tag equals `v<version>`. A tag/source mismatch fails the job
    before anything is built.
-2. **Qt 6.8.3** — installed via `jurplel/install-qt-action`.
+2. **Native dependencies** — `SQLite3`, `libcurl`, and the C++20 Nuski UI framework (resolved locally or fetched automatically by CMake).
 3. **Worker bundle** — `npm ci`, `typecheck:worker`, `build:worker`,
    `test:worker` produce `worker/dist/main.cjs` and its production
    `node_modules`.
@@ -82,37 +82,31 @@ package:
 1. `cmake --install` into an `AppDir/` tree under the build directory.
 2. The desktop file, metainfo, and icon are validated (these are installed by
    the CMake rules for Linux).
-3. Qt plugins are copied into a private staging directory, where unused SQL
-   drivers (`mysql`, `mimer`, `odbc`, `psql`) are removed; only SQLite is
-   deployed. The installed Qt SDK is never modified. `libqsqlmimer.so` in
-   particular depends on an absent `libmimerapi.so` and would otherwise abort
-   deployment.
-4. `linuxdeploy` with `linuxdeploy-plugin-qt` bundles non-Qt and Qt
-   dependencies into `AppDir/`. A stale Qt 6 hook is removed after deployment.
-5. `appimagetool` with a pinned type-2 runtime turns `AppDir/` into the
+3. `linuxdeploy` bundles native shared dependencies (`libsqlite3`, `libcurl`)
+   into `AppDir/`.
+4. `appimagetool` with a pinned type-2 runtime turns `AppDir/` into the
    `.AppImage`.
-6. The portable archive is `tar -czf` of `AppDir/usr/`.
+5. The portable archive is `tar -czf` of `AppDir/usr/`.
 
 The script also guards the result: required files must exist, every binary must
-match the target architecture, and `ldd` must report no unresolved libraries
-before the AppImage is produced.
+match the target architecture, `ldd` must report no unresolved libraries, and
+a headless AppImage screenshot smoke test must succeed before publication.
 
-The four external tools — `linuxdeploy`, `linuxdeploy-plugin-qt`,
-`appimagetool`, and the AppImage type-2 runtime — are downloaded from
-**versioned upstream releases and pinned by SHA-256**. The workflow never uses
-moving `continuous` assets or repository-hosted binary mirrors. Tool AppImages
-run with `APPIMAGE_EXTRACT_AND_RUN=1`, so the build does not depend on FUSE.
-The per-architecture checksums live in the workflow matrix.
+The three external tools — `linuxdeploy`, `appimagetool`, and the AppImage
+type-2 runtime — are downloaded from **versioned upstream releases and pinned
+by SHA-256**. The workflow never uses moving `continuous` assets or
+repository-hosted binary mirrors. Tool AppImages run with
+`APPIMAGE_EXTRACT_AND_RUN=1`, so the build does not depend on FUSE. The
+per-architecture checksums live in the workflow matrix.
 
-Linux x64 builds on Ubuntu 22.04 to retain a lower glibc floor. Qt's official
-Linux arm64 package requires Ubuntu 24.04, so the arm64 AppImage has that newer
-glibc compatibility floor.
+Linux x64 builds on Ubuntu 22.04 to retain a lower glibc floor, and Linux arm64
+builds on Ubuntu 24.04-arm.
 
 ## Windows: setup executable and portable ZIP
 
 1. `cmake --install` stages the application into `stage/`.
-2. `windeployqt` runs against both the GUI and the agent; unused SQL drivers
-   are removed.
+2. Native `SQLite3` and `libcurl` runtime DLLs from `vcpkg` are copied into
+   `stage/bin/`.
 3. The **portable ZIP** is `Compress-Archive` of the staged tree.
 4. The **setup executable** is compiled from `native/packaging/windows/installer.nsi`
    with NSIS `makensis`. The installer is per-user (installs under
@@ -123,17 +117,15 @@ glibc compatibility floor.
 by SHA-256 before extracting `makensis.exe` under `RUNNER_TEMP`.
 
 Windows arm64 cross-compiles with `ilammy/msvc-dev-cmd` (`amd64_arm64`) and the
-`win64_msvc2022_arm64` Qt kit on a `windows-11-arm` runner.
+`arm64-windows` vcpkg triplet on a `windows-11-arm` runner.
 
 ## macOS: DMG and ZIP
 
 1. A `.icns` is generated from `assets/logo.png` with `sips` + `iconutil` and
    passed to CMake as `CYBERSNAPPER_MACOS_ICON`.
-2. `cmake --install` stages `CyberSnapper.app`.
-3. `macdeployqt` bundles Qt for the app, agent, and CLI. A `brotli` helper
-   library is copied in and its `@rpath` references are rewritten, and unused
-   SQL drivers are removed.
-4. The app bundle is **ad-hoc signed** (`codesign --force --deep --sign -`);
+2. `cmake --install` stages `CyberSnapper.app` linking system frameworks,
+   `libsqlite3`, and `libcurl`.
+3. The app bundle is **ad-hoc signed** (`codesign --force --deep --sign -`);
    it is not notarized. The **DMG** is created with `hdiutil` and the **ZIP**
    with `ditto`.
 
@@ -159,9 +151,7 @@ together, not just the build tree:
 
 The worker, Node, and browser locations are injected through
 `CYBERSNAPPER_AGENT`, `CYBERSNAPPER_WORKER_ENTRY`, `CYBERSNAPPER_NODE`, and
-`CYBERSNAPPER_BROWSER_CACHE`. Each job strips `QT_PLUGIN_PATH` and
-`QML2_IMPORT_PATH` so the packaged binaries resolve Qt from the package, not
-from the runner's full Qt install.
+`CYBERSNAPPER_BROWSER_CACHE`.
 
 Because this step runs before `upload-artifact`, a package that cannot actually
 launch Chromium never reaches the release.

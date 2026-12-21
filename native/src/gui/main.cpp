@@ -1,260 +1,195 @@
-#include "core/Paths.h"
-#include "core/Rpc.h"
-#include "gui/MainWindow.h"
+#include "gui/AppWindow.h"
 
-#include <QApplication>
-#include <QColor>
-#include <QDir>
-#include <QFileInfo>
-#include <QPalette>
-#include <QProcess>
-#include <QTabWidget>
-#include <QThread>
-#include <QTimer>
-#include <QTextStream>
-#include <QVersionNumber>
+#include "core/PlatformUtil.h"
 
-using namespace CyberSnapper;
+#include <nuski/gfx/software_backend.h>
+#include <nuski/gpu/gpu_presenter.h>
+#include <nuski/window/window.h>
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <memory>
+#include <variant>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
+using namespace CyberSnapper;
+using namespace CyberSnapper::Gui;
+namespace gfx = nuski::gfx;
+namespace window = nuski::window;
 
-bool newerApplicationVersion(const QString &agentVersion) {
-  const QVersionNumber application = QVersionNumber::fromString(QCoreApplication::applicationVersion());
-  const QVersionNumber agent = QVersionNumber::fromString(agentVersion);
-  return !application.isNull() && !agent.isNull() && QVersionNumber::compare(application, agent) > 0;
+constexpr int kWidth = 1280;
+constexpr int kHeight = 800;
+
+bool exportScreenshot(AppWindow &app, const std::string &output) {
+  auto &context = app.uiContext();
+  gfx::DrawList frame;
+  context.RenderFrame(app.root(), frame, kWidth, kHeight, 1.f);
+  gfx::SoftwareBackend renderer;
+  if (!renderer.resize(kWidth, kHeight, gfx::FramebufferFormat::RGBA8)) return false;
+  renderer.render(frame, context.glyphs.atlas, context.sprites.atlas,
+                  nuski::ui::UiContext::rgba(context.theme.window));
+
+  int left = 0, top = 0, right = kWidth, bottom = kHeight;
+  if (auto *modal = dynamic_cast<nuski::ui::ModalDialog *>(app.root().top())) {
+    const auto box = modal->bounds;
+    left = std::clamp(int(std::floor(box.x)), 0, kWidth);
+    top = std::clamp(int(std::floor(box.y)), 0, kHeight);
+    right = std::clamp(int(std::ceil(box.right())), 0, kWidth);
+    bottom = std::clamp(int(std::ceil(box.bottom())), 0, kHeight);
+  }
+  if (left >= right || top >= bottom) return false;
+  gfx::Image image;
+  image.width = right - left;
+  image.height = bottom - top;
+  image.pixels.reserve(image.width * image.height * 4);
+  const auto pixels = renderer.pixels();
+  for (int y = top; y < bottom; ++y) {
+    for (int x = left; x < right; ++x) {
+      const int offset = (y * kWidth + x) * 4;
+      const int alpha = pixels[offset + 3];
+      for (int channel = 0; channel < 3; ++channel) {
+        const int value = pixels[offset + channel];
+        image.pixels.push_back(alpha ? std::min(255, (value * 255 + alpha / 2) / alpha) : 0);
+      }
+      image.pixels.push_back(alpha);
+    }
+  }
+  const auto png = gfx::encodePng(image);
+  return !png.empty() && Platform::writeFileAtomic(std::u8string(output.begin(), output.end()),
+      {reinterpret_cast<const char *>(png.data()), png.size()});
 }
 
-void ensureCurrentAgent() {
-  const QString server = Paths::agentServerName();
-  QString error;
-  const QJsonObject ping = blockingRpcCall(server, QStringLiteral("agent.ping"), {}, 300, &error);
-  if (ping.isEmpty()) {
-    QProcess::startDetached(Paths::agentExecutable(), {});
-    return;
-  }
-
-  const QString agentVersion = ping.value(QStringLiteral("version")).toString();
-  if (agentVersion == QCoreApplication::applicationVersion() || !newerApplicationVersion(agentVersion)) return;
-
-  error.clear();
-  const QJsonObject status = blockingRpcCall(server, QStringLiteral("agent.status"), {}, 1000, &error);
-  if (status.isEmpty() || status.value(QStringLiteral("activeJobs")).toInt() > 0 ||
-      status.value(QStringLiteral("queuedJobs")).toInt() > 0 ||
-      status.value(QStringLiteral("browserOperations")).toBool() ||
-      status.value(QStringLiteral("queuedBrowserOperations")).toInt() > 0) {
-    QTextStream(stderr) << "CyberSnapper " << QCoreApplication::applicationVersion()
-                        << " found agent " << agentVersion
-                        << "; the older agent is busy and was left running.\n";
-    return;
-  }
-
-  error.clear();
-  if (blockingRpcCall(server, QStringLiteral("agent.stop"), {{QStringLiteral("force"), false}},
-                      1000, &error).isEmpty()) {
-    QTextStream(stderr) << "Could not stop older CyberSnapper agent " << agentVersion
-                        << ": " << error << '\n';
-    return;
-  }
-  for (int attempt = 0; attempt < 30; ++attempt) {
-    QThread::msleep(100);
-    QString ignored;
-    if (blockingRpcCall(server, QStringLiteral("agent.ping"), {}, 100, &ignored).isEmpty()) {
-      QProcess::startDetached(Paths::agentExecutable(), {});
-      return;
-    }
-  }
-  QTextStream(stderr) << "Older CyberSnapper agent did not stop in time; it was not replaced.\n";
-}
-
-} // namespace
-
-int main(int argc, char **argv) {
-  QApplication application(argc, argv);
-  application.setOrganizationName("CyberBrand");
-  application.setOrganizationDomain("cyberbrand.net");
-  application.setApplicationName("CyberSnapper");
-  application.setApplicationDisplayName("CyberSnapper");
-  application.setApplicationVersion(CYBERSNAPPER_VERSION);
-  application.setWindowIcon(QIcon(":/cybersnapper/logo.png"));
-
-  QPalette palette = application.palette();
-  if (qEnvironmentVariable("CYBERSNAPPER_UI_THEME").compare("dark", Qt::CaseInsensitive) == 0) {
-    const QColor window("#101827");
-    const QColor base("#09111f");
-    const QColor raised("#223149");
-    const QColor text("#e8f5ff");
-    const QColor muted("#8fa5b8");
-    const QColor accent("#19bce8");
-    palette.setColor(QPalette::Window, window);
-    palette.setColor(QPalette::WindowText, text);
-    palette.setColor(QPalette::Base, base);
-    palette.setColor(QPalette::AlternateBase, QColor("#162238"));
-    palette.setColor(QPalette::ToolTipBase, raised);
-    palette.setColor(QPalette::ToolTipText, text);
-    palette.setColor(QPalette::Text, text);
-    palette.setColor(QPalette::Button, raised);
-    palette.setColor(QPalette::ButtonText, text);
-    palette.setColor(QPalette::BrightText, QColor("#ffffff"));
-    palette.setColor(QPalette::Link, accent);
-    palette.setColor(QPalette::Highlight, accent);
-    palette.setColor(QPalette::HighlightedText, QColor("#04111b"));
-    palette.setColor(QPalette::PlaceholderText, muted);
-    palette.setColor(QPalette::Mid, QColor("#53657a"));
-    palette.setColor(QPalette::Midlight, QColor("#30445f"));
-    palette.setColor(QPalette::Disabled, QPalette::Text, muted);
-    palette.setColor(QPalette::Disabled, QPalette::ButtonText, muted);
-  }
-  for (const auto group : {QPalette::Active, QPalette::Inactive}) {
-    const QColor window = palette.color(group, QPalette::Window);
-    const QColor button = window.lightness() < 128 ? window.lighter(155) : window.darker(108);
-    palette.setColor(group, QPalette::Button, button);
-  }
-  application.setPalette(palette);
-  application.setStyleSheet(R"(
-    QPushButton {
-      background-color: palette(button);
-      color: palette(button-text);
-      border: 1px solid palette(highlight);
-      border-radius: 5px;
-      padding: 6px 12px;
-      min-height: 20px;
-    }
-    QPushButton:hover, QPushButton:focus {
-      background-color: palette(midlight);
-      border-width: 2px;
-      padding: 5px 11px;
-    }
-    QPushButton:pressed { background-color: palette(mid); }
-    QPushButton:disabled {
-      color: palette(mid);
-      border-color: palette(mid);
-    }
-    QPushButton#primaryAction {
-      background-color: palette(highlight);
-      color: palette(highlighted-text);
-      font-weight: 600;
-      padding-left: 20px;
-      padding-right: 20px;
-    }
-    QPushButton#primaryAction:disabled {
-      background-color: palette(button);
-      color: palette(mid);
-      border-color: palette(mid);
-    }
-    QWidget#capturePage QPushButton {
-      padding: 3px 10px;
-      min-height: 20px;
-    }
-    QWidget#capturePage QPushButton:hover, QWidget#capturePage QPushButton:focus {
-      padding: 2px 9px;
-    }
-    QPushButton#destructiveAction {
-      border-color: #c63c4f;
-      color: #c63c4f;
-      font-weight: 600;
-    }
-    QPushButton#destructiveAction:hover, QPushButton#destructiveAction:focus {
-      background-color: #c63c4f;
-      color: white;
-    }
-    QGroupBox {
-      font-weight: 600;
-      margin-top: 8px;
-    }
-    QGroupBox::title {
-      subcontrol-origin: margin;
-      left: 8px;
-      padding: 0 4px;
-    }
-    QToolBar#mainNavigation {
-      spacing: 2px;
-      padding: 4px;
-      border-bottom: 1px solid palette(mid);
-    }
-    QToolBar#mainNavigation QToolButton {
-      padding: 6px 8px;
-      margin: 1px;
-      border: 1px solid transparent;
-      border-radius: 5px;
-    }
-    QToolBar#mainNavigation QToolButton:hover {
-      background-color: palette(midlight);
-      border-color: palette(highlight);
-    }
-    QToolBar#mainNavigation QToolButton:checked {
-      background-color: palette(highlight);
-      color: palette(highlighted-text);
-      font-weight: 600;
-    }
-    QLabel#helperText {
-      background-color: palette(base);
-      color: palette(text);
-      border-left: 3px solid palette(highlight);
-      padding: 5px 7px;
-    }
-    QLabel#pageTitle {
-      font-size: 20px;
-      font-weight: 700;
-    }
-    QLabel#metricValue {
-      font-size: 24px;
-      font-weight: 700;
-      color: palette(highlight);
-      padding: 4px 0;
-    }
-  )");
-
-  ensureCurrentAgent();
-
-  MainWindow window;
-  const QString screenshotPath = qEnvironmentVariable("CYBERSNAPPER_UI_SCREENSHOT");
-  if (!screenshotPath.isEmpty()) window.resize(1280, 800);
-  window.show();
-  bool tabOk = false;
-  const int requestedTab = qEnvironmentVariableIntValue("CYBERSNAPPER_UI_TAB", &tabOk);
-  if (tabOk) {
-    if (auto *tabs = window.findChild<QTabWidget *>("mainTabs")) tabs->setCurrentIndex(requestedTab);
-  }
-  QTimer::singleShot(250, &window, &MainWindow::connectToAgent);
-  if (!screenshotPath.isEmpty()) {
-    const QString scene = qEnvironmentVariable("CYBERSNAPPER_UI_SCENE").trimmed().toLower();
-    if (!scene.isEmpty()) {
-      auto *poll = new QTimer(&window);
-      poll->setInterval(100);
-      auto *elapsed = new int(0);
-      QObject::connect(poll, &QTimer::timeout, &window,
-                       [&application, &window, screenshotPath, scene, poll, elapsed] {
-        *elapsed += poll->interval();
-        if (!window.prepareScreenshotScene(scene)) {
-          if (*elapsed < 15000) return;
-          QTextStream(stderr) << "Timed out preparing documentation scene: " << scene << '\n';
-          poll->stop();
-          delete elapsed;
-          application.exit(3);
-          return;
-        }
-        poll->stop();
-        QTimer::singleShot(200, &window, [&application, &window, screenshotPath, elapsed] {
-          QDir().mkpath(QFileInfo(screenshotPath).absolutePath());
-          // Modal-targeting scenes (presentation, pagePreparation,
-          // contentBlocking) grab the open dialog; everything else grabs the
-          // main window.
-          QWidget *target = QApplication::activeModalWidget();
-          if (!target) target = &window;
-          const bool saved = target->grab().save(screenshotPath, "PNG");
-          delete elapsed;
-          application.exit(saved ? 0 : 4);
+int runScreenshot(AppWindow &app, const std::string &output) {
+  auto scene = Platform::getEnv("CYBERSNAPPER_UI_SCENE");
+  if (scene.empty()) scene = Platform::getEnv("CYBERSNAPPER_UI_SCREENSHOT_SCENE");
+  const auto weak = nuski::WeakRef(app);
+  auto &loop = app.loop();
+  int result = 3;
+  const auto timeout = loop.addTimer(15000, false, [weak] {
+    weak.invoke([](AppWindow &window) { window.loop().quit(); });
+  });
+  nuski::EventLoop::TimerId poll = 0;
+  poll = loop.addTimer(100, true, [weak, scene, timeout, &poll, &output, &result] {
+    weak.invoke([&](AppWindow &window) {
+      const bool ready = window.prepareScreenshotScene(scene);
+      gfx::DrawList frame;
+      window.uiContext().RenderFrame(window.root(), frame, kWidth, kHeight, 1.f);
+      if (!ready) return;
+      window.loop().cancelTimer(poll);
+      window.loop().cancelTimer(timeout);
+      window.loop().addTimer(200, false, [weak, &output, &result] {
+        weak.invoke([&](AppWindow &settled) {
+          result = exportScreenshot(settled, output) ? 0 : 4;
+          settled.loop().quit();
         });
       });
-      poll->start();
-      return application.exec();
-    }
-    bool delayOk = false;
-    const int requestedDelay = qEnvironmentVariableIntValue("CYBERSNAPPER_UI_SCREENSHOT_DELAY", &delayOk);
-    QTimer::singleShot(delayOk ? qMax(250, requestedDelay) : 1500, &window, [&application, &window, screenshotPath] {
-      window.grab().save(screenshotPath);
-      application.quit();
     });
-  }
-  return application.exec();
+  });
+  app.connectToAgent();
+  loop.run();
+  loop.cancelTimer(poll);
+  if (result == 3) std::cerr << "Timed out preparing screenshot scene " << scene << '\n';
+  if (result == 4) std::cerr << "Could not save screenshot " << output << '\n';
+  return result;
 }
+
+int run() {
+  const auto output = Platform::getEnv("CYBERSNAPPER_UI_SCREENSHOT");
+  const bool headless = !output.empty();
+  auto font = loadUiFont();
+  if (!font) {
+    std::cerr << "CyberSnapper could not load a system font.\n";
+    return 2;
+  }
+  ensureCurrentAgent();
+  nuski::EventLoop loop;
+  std::unique_ptr<window::Window> surface;
+  std::unique_ptr<window::Presenter> presenter;
+  nuski::ui::UiContext context(std::move(*font), makeCyberSnapperTheme(headless), &loop);
+  if (auto mono = loadMonospaceFont()) context.setMonospaceFont(std::move(*mono));
+  context.followSystemTheme = !headless && !isDarkThemeRequested();
+  AppWindow app(loop, context, headless);
+  auto [width, height] = app.savedWindowSize();
+  window::WindowConfig config;
+  config.title = "CyberSnapper";
+  config.appId = "net.cyberbrand.CyberSnapper";
+  config.width = headless ? kWidth : width;
+  config.height = headless ? kHeight : height;
+  config.minWidth = AppWindow::kMinWidth;
+  config.minHeight = AppWindow::kMinHeight;
+  config.scale = 1.f;
+  config.renderer = headless ? window::RendererPolicy::Software : window::RendererPolicy::HybridAuto;
+  surface = headless ? window::Window::createHeadless(config, loop)
+                     : window::Window::createNative(config, loop);
+  if (!surface) return 2;
+  context.window = surface.get();
+  if (headless) return runScreenshot(app, output);
+
+  if (const auto logo = loadEmbeddedLogo()) surface->setIcon({&*logo, 1});
+  presenter = nuski::gpu::createPresenter(surface->surfaceHandle(), config.renderer, surface.get());
+  if (!presenter) presenter = window::createSoftwarePresenter(surface->surfaceHandle());
+  if (!presenter) return 2;
+  context.presenter = presenter.get();
+
+  const auto weak = nuski::WeakRef(app);
+  app.setRepaintCallback([weak, &surface, &presenter] {
+    weak.invoke([&](AppWindow &window) {
+      if (surface->isClosed() || !surface->physicalWidth() || !surface->physicalHeight()) return;
+      gfx::DrawList frame;
+      auto &ui = window.uiContext();
+      ui.RenderFrame(window.root(), frame, surface->logicalWidth(), surface->logicalHeight(), surface->scale());
+      presenter->resize(surface->physicalWidth(), surface->physicalHeight(), surface->scale());
+      presenter->present(frame, ui.glyphs.atlas, ui.sprites.atlas, nuski::ui::UiContext::rgba(ui.theme.window));
+    });
+  });
+  app.setQuitCallback([&surface] { surface->close(); });
+  surface->setCloseInterceptor([weak] {
+    bool allow = true;
+    weak.invoke([&](AppWindow &window) { allow = window.handleCloseRequest(); });
+    return allow;
+  });
+  surface->setEventCallback([weak, &width, &height](const window::InputEvent &event) {
+    weak.invoke([&](AppWindow &app) {
+      // Minimize and close can report a zero-sized surface.
+      if (const auto *resize = std::get_if<window::ResizeEvent>(&event);
+          resize && resize->logicalWidth && resize->logicalHeight) {
+        width = resize->logicalWidth;
+        height = resize->logicalHeight;
+      }
+      if (std::holds_alternative<window::CloseEvent>(event)) {
+        app.loop().quit();
+        return;
+      }
+      const auto *key = std::get_if<window::KeyEvent>(&event);
+      if (!key || !app.handleGlobalKey(*key)) app.uiContext().dispatch(app.root(), event);
+      app.requestRepaint();
+    });
+  });
+  surface->setPlatformEventCallback([weak](const window::PlatformEvent &event) {
+    weak.invoke([&](AppWindow &app) {
+      app.uiContext().dispatch(app.root(), event);
+      app.requestRepaint();
+    });
+  });
+  surface->show();
+  app.connectToAgent();
+  app.requestRepaint();
+  loop.run();
+  app.saveUiState(width, height);
+  return 0;
+}
+} // namespace
+
+#ifdef _WIN32
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) { return run(); }
+#else
+int main() { return run(); }
+#endif

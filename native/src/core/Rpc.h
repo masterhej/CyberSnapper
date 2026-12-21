@@ -1,84 +1,70 @@
 #pragma once
 
-#include <QHash>
-#include <QJsonObject>
-#include <QLocalServer>
-#include <QLocalSocket>
-#include <QObject>
+#include "core/JsonUtil.h"
+
+#include <nuski/core/event_loop.h>
+#include <nuski/core/signal.h>
+#include <nuski/core/weak_ref.h>
+
+#include <cstdint>
 #include <functional>
+#include <memory>
+#include <string>
 
 namespace CyberSnapper {
 
-QByteArray encodeRpcFrame(const QJsonObject &message);
+// Encodes a protocol-v1 RPC frame: 4-byte unsigned big-endian length + compact UTF-8 JSON.
+// Returns empty string if the serialized JSON exceeds the 16 MiB protocol limit.
+std::string encodeRpcFrame(const JsonObj &message);
 
-class RpcPeer final : public QObject {
-  Q_OBJECT
+class RpcServer final : public nuski::WeakAnchor {
 public:
-  explicit RpcPeer(QLocalSocket *socket, QObject *parent = nullptr);
-  void send(const QJsonObject &message);
-  QLocalSocket *socket() const;
+  using Handler = std::function<JsonObj(const std::string &, const JsonObj &)>;
 
-signals:
-  void messageReceived(const QJsonObject &message);
-  void disconnected(RpcPeer *peer);
-  void protocolError(const QString &message);
+  explicit RpcServer(nuski::EventLoop &loop);
+  ~RpcServer();
 
-private slots:
-  void readAvailable();
+  RpcServer(const RpcServer &) = delete;
+  RpcServer &operator=(const RpcServer &) = delete;
 
-private:
-  QLocalSocket *m_socket;
-  QByteArray m_buffer;
-};
-
-class RpcServer final : public QObject {
-  Q_OBJECT
-public:
-  using Handler = std::function<QJsonObject(const QString &, const QJsonObject &)>;
-
-  explicit RpcServer(QObject *parent = nullptr);
-  bool listen(const QString &name, Handler handler, QString *error = nullptr);
-  void broadcast(const QString &event, const QJsonObject &data);
+  bool listen(const std::string &name, Handler handler, std::string *error = nullptr);
+  void close();
+  void broadcast(const std::string &event, const JsonObj &data);
   int connectionCount() const;
 
-signals:
-  void clientCountChanged(int count);
-
-private slots:
-  void acceptConnections();
+  nuski::Signal<int> clientCountChanged;
 
 private:
-  QLocalServer m_server;
-  QList<RpcPeer *> m_peers;
-  Handler m_handler;
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
 };
 
-class RpcClient final : public QObject {
-  Q_OBJECT
+class RpcClient final : public nuski::WeakAnchor {
 public:
-  using Callback = std::function<void(const QJsonObject &, const QJsonObject &)>;
+  using Callback = std::function<void(const JsonObj &, const JsonObj &)>;
 
-  explicit RpcClient(QObject *parent = nullptr);
-  void connectToAgent(const QString &serverName);
+  explicit RpcClient(nuski::EventLoop &loop);
+  ~RpcClient();
+
+  RpcClient(const RpcClient &) = delete;
+  RpcClient &operator=(const RpcClient &) = delete;
+
+  void connectToAgent(const std::string &serverName);
   bool isConnected() const;
-  QString call(const QString &method, const QJsonObject &params = {}, Callback callback = {});
+  std::string call(const std::string &method, const JsonObj &params = {}, Callback callback = {});
   void disconnectFromAgent();
 
-signals:
-  void connected();
-  void disconnected();
-  void connectionError(const QString &message);
-  void eventReceived(const QString &event, const QJsonObject &data);
+  nuski::Signal<> connected;
+  nuski::Signal<> disconnected;
+  nuski::Signal<std::string> connectionError;
+  nuski::Signal<std::string, JsonObj> eventReceived;
 
 private:
-  QLocalSocket m_socket;
-  QByteArray m_buffer;
-  QHash<QString, Callback> m_callbacks;
-
-  void readAvailable();
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
 };
 
-QJsonObject blockingRpcCall(const QString &serverName, const QString &method,
-                            const QJsonObject &params, int timeoutMs, QString *error = nullptr);
+JsonObj blockingRpcCall(const std::string &serverName, const std::string &method,
+                        const JsonObj &params, int timeoutMs, std::string *error = nullptr);
 
 } // namespace CyberSnapper

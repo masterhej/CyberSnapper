@@ -1,62 +1,73 @@
 #pragma once
 
+#include "core/AppSettings.h"
 #include "core/BrowserManager.h"
 #include "core/JobManager.h"
+#include "core/JsonUtil.h"
+#include "core/LoopCallGate.h"
 #include "core/RestServer.h"
 #include "core/Scheduler.h"
 #include "core/SubscriptionRefresher.h"
 
-#include <QHash>
-#include <QJsonObject>
-#include <QObject>
-#include <QSettings>
+#include <nuski/core/event_loop.h>
+#include <nuski/core/signal.h>
+#include <nuski/core/weak_ref.h>
+
 #include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace CyberSnapper {
 
 class ProjectStore;
 
-class AgentService final : public QObject {
-  Q_OBJECT
+class AgentService final : public nuski::WeakAnchor {
 public:
-  explicit AgentService(QObject *parent = nullptr);
-  ~AgentService() override;
+  explicit AgentService(nuski::EventLoop &loop);
+  ~AgentService();
 
-  bool start(QString *error = nullptr);
+  AgentService(const AgentService &) = delete;
+  AgentService &operator=(const AgentService &) = delete;
+
+  bool start(std::string *error = nullptr);
   void shutdown();
-  QJsonObject handle(const QString &method, const QJsonObject &params);
-  QJsonObject invokeThreadSafe(const QString &method, const QJsonObject &params);
+  JsonObj handle(const std::string &method, const JsonObj &params);
+  JsonObj invokeThreadSafe(const std::string &method, const JsonObj &params);
 
-signals:
-  void eventPublished(const QString &event, const QJsonObject &data);
-  void notificationRequested(const QString &title, const QString &message);
-  void quitRequested();
+  nuski::Signal<std::string, JsonObj> eventPublished;
+  nuski::Signal<std::string, std::string> notificationRequested;
+  nuski::Signal<> quitRequested;
 
 private:
-  QSettings m_settings;
-  QHash<QString, std::shared_ptr<ProjectStore>> m_projects;
-  QString m_activeProjectId;
+  nuski::EventLoop &m_loop;
+  LoopCallGate m_callGate;
+  AppSettings m_settings;
+  std::unordered_map<std::string, std::shared_ptr<ProjectStore>> m_projects;
+  std::vector<std::string> m_projectOrder;
+  std::string m_activeProjectId;
   BrowserManager m_browsers;
   JobManager m_jobs;
   Scheduler m_scheduler;
   SubscriptionRefresher m_subscriptions;
   RestServer m_rest;
+  std::vector<nuski::ScopedConnection> m_connections;
   bool m_started = false;
 
-  QList<ProjectStore *> stores() const;
-  ProjectStore *project(const QString &projectId = {}) const;
-  ProjectStore *projectForJob(const QString &jobId) const;
-  ProjectStore *projectForArtifact(const QString &artifactId) const;
-  ProjectStore *openProject(const QString &root, const QString &name, bool createProject,
-                            QString *error);
-  QString submitJob(ProjectStore *store, JobRequest request, QString *error,
-                    bool recovering = false);
+  std::vector<ProjectStore *> stores() const;
+  ProjectStore *project(const std::string &projectId = {}) const;
+  ProjectStore *projectForJob(const std::string &jobId) const;
+  ProjectStore *projectForArtifact(const std::string &artifactId) const;
+  ProjectStore *openProject(const std::string &root, const std::string &name, bool createProject,
+                            std::string *error);
+  std::string submitJob(ProjectStore *store, JobRequest request, std::string *error,
+                        bool recovering = false);
   void recoverQueuedJobs();
-  void rememberProject(const QString &root);
-  bool configureApi(bool enabled, QString *plainToken, QString *error);
-  static QByteArray tokenHash(const QString &token);
-  static QString generateToken();
-  static QJsonObject failure(const QString &code, const QString &message, int status = 400);
+  void rememberProject(const std::string &root);
+  bool configureApi(bool enabled, std::string *plainToken, std::string *error);
+  static std::string tokenHash(const std::string &token);
+  static std::string generateToken();
+  static JsonObj failure(const std::string &code, const std::string &message, int status = 400);
 };
 
 } // namespace CyberSnapper

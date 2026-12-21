@@ -1,7 +1,34 @@
 # Third-party notices
 
-CyberSnapper bundles or depends on the following third-party materials. This
-file is bundled with release artifacts alongside the ISC license in `LICENSE`.
+CyberSnapper is licensed under the **GNU General Public License v3.0**
+(`GPL-3.0-only`, see `LICENSE`) and bundles or depends on the following
+third-party materials. This file is distributed with release artifacts alongside
+`LICENSE` and `LICENSES/Unicode-3.0.txt`.
+
+## Nuski (native C++20 UI framework)
+
+CyberSnapper's native desktop interface, event loop, rendering backend, and
+cross-platform windowing use **Nuski** (`GPL-3.0-only OR LicenseRef-Nuski-Commercial`),
+Copyright (c) 2026 Cyber System Technologies LLC.
+
+### Derived Unicode & CLDR data (`Unicode-3.0`)
+
+Nuski incorporates derived Unicode character property, BiDi, line-break,
+grapheme, and CLDR plural tables licensed under the **Unicode License v3**
+(`Unicode-3.0`).
+
+> Copyright © 2004-2023 Unicode, Inc. All rights reserved.
+> Licensed under the Unicode License v3 reproduced in `LICENSES/Unicode-3.0.txt`.
+
+## Native C/C++ libraries
+
+- **SQLite3** — Public Domain (<https://sqlite.org/copyright.html>). Used for
+  portable project databases (`project.sqlite`).
+- **cpp-httplib** (`v0.52.0`) — MIT License
+  (<https://github.com/yhirose/cpp-httplib>). Used for the opt-in localhost
+  REST v1 API server.
+- **libcurl** — curl License (MIT/X-style, <https://curl.se/docs/copyright.html>).
+  Used by the background agent for SSRF-hardened community filter-list refreshes.
 
 ## @ghostery/adblocker (worker)
 
@@ -33,6 +60,5 @@ user.
 
 ## Other runtime dependencies
 
-`playwright` (Apache-2.0), `sharp` (Apache-2.0), and the Qt 6 framework
-(LGPL-3.0/GPL-3.0 commercial dual-license, linked dynamically) retain their
-own licenses as distributed. Consult each package for full notices.
+`playwright` (Apache-2.0) and `sharp` (Apache-2.0) retain their own licenses as
+distributed. Consult each package for full notices.

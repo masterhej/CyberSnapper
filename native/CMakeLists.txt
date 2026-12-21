@@ -1,4 +1,12 @@
 set(CYBERSNAPPER_CORE_SOURCES
+  src/core/JsonUtil.cpp
+  src/core/TimeUtil.cpp
+  src/core/PlatformUtil.cpp
+  src/core/AppSettings.cpp
+  src/core/SqliteDb.cpp
+  src/core/IpPolicy.cpp
+  src/core/HttpsClient.cpp
+  src/core/AsyncProcess.cpp
   src/core/Models.cpp
   src/core/Paths.cpp
   src/core/ProjectStore.cpp
@@ -15,12 +23,18 @@ set(CYBERSNAPPER_CORE_SOURCES
 add_library(cybersnapper_core STATIC ${CYBERSNAPPER_CORE_SOURCES})
 target_include_directories(cybersnapper_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cybersnapper_core
-  PUBLIC Qt6::Core Qt6::Network Qt6::Sql
+  PUBLIC Nuski::core
+  PRIVATE ${CYBERSNAPPER_SQLITE_TARGET} CURL::libcurl
 )
 target_compile_definitions(cybersnapper_core PUBLIC
   CYBERSNAPPER_VERSION="${PROJECT_VERSION}"
   CYBERSNAPPER_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
 )
+if(APPLE)
+  target_link_libraries(cybersnapper_core PRIVATE "-framework CoreFoundation")
+elseif(WIN32)
+  target_link_libraries(cybersnapper_core PRIVATE ws2_32 advapi32 shell32 bcrypt)
+endif()
 
 find_path(CPP_HTTPLIB_INCLUDE_DIR httplib.h)
 if(NOT CPP_HTTPLIB_INCLUDE_DIR)
@@ -37,54 +51,44 @@ else()
   target_include_directories(cybersnapper_core PRIVATE ${CPP_HTTPLIB_INCLUDE_DIR})
 endif()
 
-qt_add_executable(CyberSnapper
-  src/gui/main.cpp
-  src/gui/MainWindow.cpp
-  src/gui/ContentBlockingDialog.cpp
-  resources/native.qrc
+set(CYBERSNAPPER_AGENT_SOURCES
+  src/agent/main.cpp
+  src/agent/PlatformTray.cpp
 )
+if(APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agent/PlatformTrayMac.mm")
+  list(APPEND CYBERSNAPPER_AGENT_SOURCES src/agent/PlatformTrayMac.mm)
+endif()
+
+add_executable(cybersnapper-agent ${CYBERSNAPPER_AGENT_SOURCES})
+target_link_libraries(cybersnapper-agent PRIVATE cybersnapper_core)
 if(WIN32)
-  target_sources(CyberSnapper PRIVATE resources/cybersnapper.rc)
+  target_link_libraries(cybersnapper-agent PRIVATE user32 shell32)
+elseif(APPLE)
+  target_link_libraries(cybersnapper-agent PRIVATE "-framework Cocoa")
 endif()
-target_link_libraries(CyberSnapper PRIVATE
-  cybersnapper_core Qt6::Widgets Qt6::Svg
-)
 
-set(CYBERSNAPPER_MACOS_ICON "" CACHE FILEPATH "Generated CyberSnapper .icns file")
-if(APPLE AND CYBERSNAPPER_MACOS_ICON)
-  get_filename_component(CYBERSNAPPER_MACOS_ICON_NAME "${CYBERSNAPPER_MACOS_ICON}" NAME)
-  set_source_files_properties("${CYBERSNAPPER_MACOS_ICON}" PROPERTIES
-    MACOSX_PACKAGE_LOCATION "Resources")
-  target_sources(CyberSnapper PRIVATE "${CYBERSNAPPER_MACOS_ICON}")
-  set_target_properties(CyberSnapper PROPERTIES
-    MACOSX_BUNDLE_ICON_FILE "${CYBERSNAPPER_MACOS_ICON_NAME}")
-endif()
-set_target_properties(CyberSnapper PROPERTIES
-  WIN32_EXECUTABLE TRUE
-  MACOSX_BUNDLE TRUE
-  MACOSX_BUNDLE_GUI_IDENTIFIER net.cyberbrand.CyberSnapper
-  MACOSX_BUNDLE_BUNDLE_NAME CyberSnapper
-  MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
-  MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
-)
-
-qt_add_executable(cybersnapper-agent src/agent/main.cpp resources/native.qrc)
-target_link_libraries(cybersnapper-agent PRIVATE
-  cybersnapper_core Qt6::Widgets Qt6::Svg
-)
-
-qt_add_executable(cybersnapper_cli src/cli/main.cpp)
-target_link_libraries(cybersnapper_cli PRIVATE cybersnapper_core Qt6::Core Qt6::Network)
+add_executable(cybersnapper_cli src/cli/main.cpp)
+target_link_libraries(cybersnapper_cli PRIVATE cybersnapper_core)
 set_target_properties(cybersnapper_cli PROPERTIES OUTPUT_NAME cybersnapper-cli)
 
+if(CYBERSNAPPER_BUILD_GUI)
+  include(src/gui/gui.cmake)
+endif()
+
 if(APPLE)
-  install(TARGETS CyberSnapper BUNDLE DESTINATION .)
+  if(CYBERSNAPPER_BUILD_GUI)
+    install(TARGETS CyberSnapper BUNDLE DESTINATION .)
+  endif()
   install(TARGETS cybersnapper-agent cybersnapper_cli
     RUNTIME DESTINATION CyberSnapper.app/Contents/MacOS)
   set(CYBERSNAPPER_RUNTIME_DESTINATION CyberSnapper.app/Contents/Resources)
   set(CYBERSNAPPER_NODE_DESTINATION CyberSnapper.app/Contents/Resources/runtime)
 else()
-  install(TARGETS CyberSnapper cybersnapper-agent cybersnapper_cli RUNTIME DESTINATION bin)
+  set(_cybersnapper_install_targets cybersnapper-agent cybersnapper_cli)
+  if(CYBERSNAPPER_BUILD_GUI)
+    list(PREPEND _cybersnapper_install_targets CyberSnapper)
+  endif()
+  install(TARGETS ${_cybersnapper_install_targets} RUNTIME DESTINATION bin)
   if(WIN32)
     set(CYBERSNAPPER_RUNTIME_DESTINATION bin)
     set(CYBERSNAPPER_NODE_DESTINATION bin/runtime)
@@ -112,4 +116,5 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/.playwright-browsers/
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/.runtime/
   DESTINATION ${CYBERSNAPPER_NODE_DESTINATION} OPTIONAL USE_SOURCE_PERMISSIONS)
 install(FILES ${CMAKE_SOURCE_DIR}/README.md ${CMAKE_SOURCE_DIR}/LICENSE DESTINATION .)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/LICENSES/ DESTINATION LICENSES OPTIONAL)
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/docs/ DESTINATION docs)

@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>net.cyberbrand.CyberSnapper</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>ISC</project_license>
+  <project_license>GPL-3.0-only</project_license>
   <name>CyberSnapper</name>
   <summary>Capture responsive websites and create portfolio-ready mockups</summary>
   <description>

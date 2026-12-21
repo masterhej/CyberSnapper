@@ -1,14 +1,14 @@
 #pragma once
 
+#include "core/JsonUtil.h"
 #include "core/Models.h"
+#include "core/SqliteDb.h"
 
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QLockFile>
-#include <QSqlDatabase>
-#include <QSqlQuery>
-#include <QString>
+#include <nuski/core/file_lock.h>
+
+#include <cstdint>
 #include <memory>
+#include <string>
 
 namespace CyberSnapper {
 
@@ -20,80 +20,83 @@ public:
   ProjectStore(const ProjectStore &) = delete;
   ProjectStore &operator=(const ProjectStore &) = delete;
 
-  bool open(const QString &root, QString *error = nullptr);
-  bool create(const QString &root, const QString &requestedName = {}, QString *error = nullptr);
+  bool open(const std::string &root, std::string *error = nullptr);
+  bool create(const std::string &root, const std::string &requestedName = {},
+              std::string *error = nullptr);
   bool isOpen() const;
-  QString root() const;
-  QString projectId() const;
-  QString projectName() const;
+  std::string root() const;
+  std::string projectId() const;
+  std::string projectName() const;
   bool allowLocalhost() const;
-  bool setAllowLocalhost(bool allowed, QString *error = nullptr);
+  bool setAllowLocalhost(bool allowed, std::string *error = nullptr);
 
-  CaptureProfile profile(const QString &id = "default") const;
-  QJsonArray profiles() const;
-  bool saveProfile(const CaptureProfile &profile, QString *error = nullptr);
-  bool removeProfile(const QString &id, QString *error = nullptr);
+  CaptureProfile profile(const std::string &id = "default") const;
+  JsonArr profiles() const;
+  bool saveProfile(const CaptureProfile &profile, std::string *error = nullptr);
+  bool removeProfile(const std::string &id, std::string *error = nullptr);
 
-  QJsonArray contentRulesets() const;
-  QJsonObject contentRuleset(const QString &id) const;
-  QJsonObject saveContentRuleset(const QJsonObject &ruleset, QString *error = nullptr);
-  bool removeContentRuleset(const QString &id, QString *error = nullptr);
+  JsonArr contentRulesets() const;
+  JsonObj contentRuleset(const std::string &id) const;
+  JsonObj saveContentRuleset(const JsonObj &ruleset, std::string *error = nullptr);
+  bool removeContentRuleset(const std::string &id, std::string *error = nullptr);
 
-  QJsonArray targetSets() const;
-  QJsonObject targetSet(const QString &id) const;
-  QJsonObject saveTargetSet(const QJsonObject &targetSet, QString *error = nullptr);
-  bool removeTargetSet(const QString &id, QString *error = nullptr);
+  JsonArr targetSets() const;
+  JsonObj targetSet(const std::string &id) const;
+  JsonObj saveTargetSet(const JsonObj &targetSet, std::string *error = nullptr);
+  bool removeTargetSet(const std::string &id, std::string *error = nullptr);
 
-  bool insertJob(const JobRequest &request, QString *error = nullptr);
-  bool updateJob(const QString &jobId, const QString &status, const QString &error = {},
-                 int completedDelta = 0, int failedDelta = 0);
-  bool applyWorkerEvent(const QString &jobId, const QJsonObject &event, QString *error = nullptr);
-  QJsonObject job(const QString &jobId) const;
-  QJsonArray jobs(int limit = 200) const;
-  QJsonArray queuedJobs() const;
+  bool insertJob(const JobRequest &request, std::string *error = nullptr);
+  bool updateJob(const std::string &jobId, const std::string &status,
+                 const std::string &error = {}, int completedDelta = 0, int failedDelta = 0);
+  bool applyWorkerEvent(const std::string &jobId, const JsonObj &event,
+                        std::string *error = nullptr);
+  JsonObj job(const std::string &jobId) const;
+  JsonArr jobs(int limit = 200) const;
+  JsonArr queuedJobs() const;
 
-  bool appendEvent(const QString &jobId, const QJsonObject &event);
-  QJsonArray events(const QString &jobId, qint64 afterSequence = -1) const;
-  bool insertArtifact(const QString &jobId, const QJsonObject &artifact);
-  QJsonArray artifacts(const QString &jobId = {}) const;
-  QJsonObject artifact(const QString &artifactId) const;
+  bool appendEvent(const std::string &jobId, const JsonObj &event);
+  JsonArr events(const std::string &jobId, std::int64_t afterSequence = -1) const;
+  bool insertArtifact(const std::string &jobId, const JsonObj &artifact);
+  JsonArr artifacts(const std::string &jobId = {}) const;
+  JsonObj artifact(const std::string &artifactId) const;
 
-  bool upsertSchedule(const QJsonObject &schedule, QString *error = nullptr);
-  bool removeSchedule(const QString &scheduleId);
-  QJsonArray schedules(bool enabledOnly = false) const;
-  bool updateScheduleRun(const QString &scheduleId, const QString &lastRun, const QString &nextRun,
-                         const QString &lastStatus);
+  bool upsertSchedule(const JsonObj &schedule, std::string *error = nullptr);
+  bool removeSchedule(const std::string &scheduleId);
+  JsonArr schedules(bool enabledOnly = false) const;
+  bool updateScheduleRun(const std::string &scheduleId, const std::string &lastRun,
+                         const std::string &nextRun, const std::string &lastStatus);
 
-  bool setBaseline(const QString &key, const QString &artifactId, const QString &relativePath = {});
-  QJsonObject baseline(const QString &key) const;
-  QJsonArray baselines() const;
-  bool removeBaseline(const QString &key, QString *error = nullptr);
-  bool insertComparison(const QJsonObject &comparison);
-  QJsonObject comparison(const QString &id) const;
-  QJsonArray comparisons(const QString &jobId = {}) const;
-  QJsonObject setComparisonReview(const QString &comparisonId, const QString &status,
-                                  const QString &note, int expectedRevision,
-                                  QString *error = nullptr);
-  QJsonObject acceptComparison(const QString &comparisonId, const QString &baselineRelativePath,
-                               const QString &note, int expectedRevision, bool force,
-                               QString *error = nullptr);
-  QJsonObject dashboard() const;
+  bool setBaseline(const std::string &key, const std::string &artifactId,
+                   const std::string &relativePath = {});
+  JsonObj baseline(const std::string &key) const;
+  JsonArr baselines() const;
+  bool removeBaseline(const std::string &key, std::string *error = nullptr);
+  bool insertComparison(const JsonObj &comparison);
+  JsonObj comparison(const std::string &id) const;
+  JsonArr comparisons(const std::string &jobId = {}) const;
+  JsonObj setComparisonReview(const std::string &comparisonId, const std::string &status,
+                              const std::string &note, int expectedRevision,
+                              std::string *error = nullptr);
+  JsonObj acceptComparison(const std::string &comparisonId,
+                           const std::string &baselineRelativePath, const std::string &note,
+                           int expectedRevision, bool force, std::string *error = nullptr);
+  JsonObj dashboard() const;
 
 private:
-  bool openInternal(const QString &root, const QString &requestedName, bool createProject, QString *error);
-  bool migrate(QString *error);
-  bool writeManifest(QString *error);
-  bool execute(const QString &sql, QString *error = nullptr) const;
-  static QJsonObject parseObject(const QVariant &value);
-  QJsonObject contentRulesetsRow(QSqlQuery &query) const;
+  bool openInternal(const std::string &root, const std::string &requestedName, bool createProject,
+                    std::string *error);
+  bool migrate(std::string *error);
+  bool writeManifest(std::string *error);
+  bool execute(const std::string &sql, std::string *error = nullptr) const;
+  static JsonObj parseObject(const std::string &text);
+  JsonObj contentRulesetsRow(SqliteStmt &stmt) const;
 
-  QString m_root;
-  QString m_projectId;
-  QString m_projectName;
+  std::string m_root;
+  std::string m_projectId;
+  std::string m_projectName;
   bool m_allowLocalhost = false;
-  QString m_connectionName;
-  QSqlDatabase m_db;
-  std::unique_ptr<QLockFile> m_lock;
+  SqliteDb m_db;
+  std::unique_ptr<nuski::core::FileLock> m_lock;
 };
 
 } // namespace CyberSnapper

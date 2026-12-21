@@ -26,7 +26,7 @@ jobs:
       - name: Install Linux build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libgl1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+          sudo apt-get install -y ninja-build libsqlite3-dev libcurl4-openssl-dev pkg-config
       - name: Worker checks with all engines
         shell: bash
         env:
@@ -48,21 +48,15 @@ jobs:
           - runner: ubuntu-22.04
             arch: x64
             node_arch: x64
-            qt_host: linux
-            qt_arch: linux_gcc_64
             tool_arch: x86_64
             linuxdeploy_sha256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
-            qt_plugin_sha256: 15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724
             appimagetool_sha256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
             runtime_sha256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
           - runner: ubuntu-24.04-arm
             arch: arm64
             node_arch: arm64
-            qt_host: linux_arm64
-            qt_arch: linux_gcc_arm64
             tool_arch: aarch64
             linuxdeploy_sha256: 620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
-            qt_plugin_sha256: bf1c24aff6d749b5cf423afad6f15abd4440f81dec1aab95706b25f6667cdcf1
             appimagetool_sha256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
             runtime_sha256: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
     runs-on: ${{ matrix.runner }}
@@ -83,17 +77,10 @@ jobs:
           CYBERSNAPPER_RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
         run: node scripts/check-release-version.mjs "$CYBERSNAPPER_RELEASE_TAG"
 
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          host: ${{ matrix.qt_host }}
-          arch: ${{ matrix.qt_arch }}
-          cache: true
-
-      - name: Install Linux build tools
+      - name: Install Linux build tools and native libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libgl1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0 file desktop-file-utils
+          sudo apt-get install -y ninja-build libsqlite3-dev libcurl4-openssl-dev pkg-config file desktop-file-utils
 
       - name: Worker checks
         shell: bash
@@ -143,17 +130,14 @@ jobs:
           mkdir -p tools
           curl --fail --location --retry 3 --output tools/linuxdeploy \
             "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-${{ matrix.tool_arch }}.AppImage"
-          curl --fail --location --retry 3 --output tools/linuxdeploy-plugin-qt \
-            "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-${{ matrix.tool_arch }}.AppImage"
           curl --fail --location --retry 3 --output tools/appimagetool \
             "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.tool_arch }}.AppImage"
           curl --fail --location --retry 3 --output tools/AppImage-runtime \
             "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-${{ matrix.tool_arch }}"
           printf '%s  %s\n' "${{ matrix.linuxdeploy_sha256 }}" tools/linuxdeploy | sha256sum --check --strict
-          printf '%s  %s\n' "${{ matrix.qt_plugin_sha256 }}" tools/linuxdeploy-plugin-qt | sha256sum --check --strict
           printf '%s  %s\n' "${{ matrix.appimagetool_sha256 }}" tools/appimagetool | sha256sum --check --strict
           printf '%s  %s\n' "${{ matrix.runtime_sha256 }}" tools/AppImage-runtime | sha256sum --check --strict
-          chmod +x tools/linuxdeploy tools/linuxdeploy-plugin-qt tools/appimagetool
+          chmod +x tools/linuxdeploy tools/appimagetool
 
       - name: Package AppImage and portable archive
         shell: bash
@@ -163,7 +147,6 @@ jobs:
           APPIMAGE_RUNTIME: ${{ github.workspace }}/tools/AppImage-runtime
         run: |
           export PATH="${{ github.workspace }}/tools:$PATH"
-          export QMAKE="${QT_ROOT_DIR}/bin/qmake"
           version=$(node -p "require('./package.json').version")
           scripts/package-linux.sh build/native release-assets "${{ matrix.arch }}" "$version"
 
@@ -171,7 +154,7 @@ jobs:
         shell: bash
         timeout-minutes: 15
         run: |
-          env -u QT_PLUGIN_PATH -u QML2_IMPORT_PATH node scripts/smoke-packaged-capture.mjs \
+          node scripts/smoke-packaged-capture.mjs \
             build/native/AppDir/usr/bin/cybersnapper-cli \
             build/native/AppDir/usr/bin/cybersnapper-agent \
             build/native/AppDir/usr/share/cybersnapper/worker/main.cjs \
@@ -194,13 +177,13 @@ jobs:
           - runner: windows-2022
             arch: x64
             node_arch: x64
-            qt_arch: win64_msvc2022_64
             msvc_arch: x64
+            vcpkg_triplet: x64-windows
           - runner: windows-11-arm
             arch: arm64
             node_arch: arm64
-            qt_arch: win64_msvc2022_arm64
             msvc_arch: amd64_arm64
+            vcpkg_triplet: arm64-windows
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -223,11 +206,9 @@ jobs:
         with:
           arch: ${{ matrix.msvc_arch }}
 
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          arch: ${{ matrix.qt_arch }}
-          cache: true
+      - name: Install native libraries (SQLite3 + libcurl)
+        shell: pwsh
+        run: vcpkg install sqlite3:${{ matrix.vcpkg_triplet }} curl:${{ matrix.vcpkg_triplet }}
 
       - name: Worker checks
         shell: bash
@@ -253,23 +234,24 @@ jobs:
       - name: Configure, build, and test
         shell: pwsh
         run: |
-          cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCYBERSNAPPER_BUILD_TESTS=ON
+          cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=${{ matrix.vcpkg_triplet }} `
+            -DCYBERSNAPPER_BUILD_TESTS=ON
           cmake --build build/native --parallel
           ctest --test-dir build/native --output-on-failure
 
       - name: Keep production worker dependencies
         run: npm prune --omit=dev
 
-      - name: Install application
-        shell: pwsh
-        run: cmake --install build/native --prefix stage --config Release
-
-      - name: Deploy Qt
+      - name: Install application and stage native DLLs
         shell: pwsh
         run: |
-          windeployqt --release --no-translations stage/bin/CyberSnapper.exe
-          windeployqt --release --no-translations stage/bin/cybersnapper-agent.exe
-          Remove-Item stage/bin/sqldrivers/qsqlmimer.dll, stage/bin/sqldrivers/qsqlodbc.dll, stage/bin/sqldrivers/qsqlpsql.dll -ErrorAction SilentlyContinue
+          cmake --install build/native --prefix stage --config Release
+          $vcpkgBin = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/${{ matrix.vcpkg_triplet }}/bin"
+          if (Test-Path $vcpkgBin) {
+            Copy-Item "$vcpkgBin/*.dll" stage/bin/ -Force
+          }
 
       - name: Create portable ZIP
         shell: pwsh
@@ -293,8 +275,6 @@ jobs:
         shell: pwsh
         timeout-minutes: 15
         run: |
-          Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
-          Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
           node scripts/smoke-packaged-capture.mjs `
             stage\bin\cybersnapper-cli.exe `
             stage\bin\cybersnapper-agent.exe `
@@ -341,19 +321,11 @@ jobs:
           CYBERSNAPPER_RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
         run: node scripts/check-release-version.mjs "$CYBERSNAPPER_RELEASE_TAG"
 
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          cache: true
-
       - name: Worker checks
         shell: bash
         run: |
           npm ci
           npx playwright install chromium
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            npx playwright install firefox webkit
-          fi
           npm run typecheck:worker
           npm run build:worker
           npm run test:worker
@@ -399,27 +371,11 @@ jobs:
       - name: Keep production worker dependencies
         run: npm prune --omit=dev
 
-      - name: Install application
-        shell: bash
-        run: cmake --install build/native --prefix stage --config Release
-
-      - name: Deploy Qt and sign
+      - name: Install application and ad-hoc sign
         shell: bash
         run: |
           set -euo pipefail
-          macdeployqt stage/CyberSnapper.app \
-            -executable=stage/CyberSnapper.app/Contents/MacOS/cybersnapper-agent \
-            -executable=stage/CyberSnapper.app/Contents/MacOS/cybersnapper-cli \
-            -always-overwrite
-          frameworks=stage/CyberSnapper.app/Contents/Frameworks
-          brew list brotli >/dev/null 2>&1 || brew install brotli
-          brotli_prefix="$(brew --prefix brotli)"
-          cp -L "$brotli_prefix/lib/libbrotlicommon.1.dylib" "$frameworks/libbrotlicommon.1.dylib"
-          for library in "$frameworks/libbrotlidec.1.dylib" "$frameworks/libbrotlienc.1.dylib"; do
-            install_name_tool -change @rpath/libbrotlicommon.1.dylib \
-              @loader_path/libbrotlicommon.1.dylib "$library"
-          done
-          rm -f stage/CyberSnapper.app/Contents/PlugIns/sqldrivers/libqsql{mimer,odbc,psql}.dylib
+          cmake --install build/native --prefix stage --config Release
           codesign --force --deep --sign - stage/CyberSnapper.app
 
       - name: Build DMG and ZIP
@@ -435,7 +391,7 @@ jobs:
         shell: bash
         timeout-minutes: 15
         run: |
-          env -u QT_PLUGIN_PATH -u QML2_IMPORT_PATH node scripts/smoke-packaged-capture.mjs \
+          node scripts/smoke-packaged-capture.mjs \
             stage/CyberSnapper.app/Contents/MacOS/cybersnapper-cli \
             stage/CyberSnapper.app/Contents/MacOS/cybersnapper-agent \
             stage/CyberSnapper.app/Contents/Resources/worker/main.cjs \

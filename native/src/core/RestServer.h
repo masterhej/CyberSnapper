@@ -1,57 +1,69 @@
 #pragma once
 
-#include <QJsonObject>
-#include <QObject>
-#include <QString>
-#include <condition_variable>
+#include "core/JsonUtil.h"
+
+#include <nuski/core/signal.h>
+#include <nuski/core/weak_ref.h>
+
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
-#include <vector>
 
-namespace httplib { class Server; }
+namespace httplib {
+class Server;
+}
 
 namespace CyberSnapper {
 
-class RestServer final : public QObject {
-  Q_OBJECT
+class RestServer final : public nuski::WeakAnchor {
 public:
-  using Handler = std::function<QJsonObject(const QString &, const QJsonObject &)>;
+  using Handler = std::function<JsonObj(const std::string &, const JsonObj &)>;
 
-  explicit RestServer(QObject *parent = nullptr);
-  ~RestServer() override;
+  RestServer();
+  ~RestServer();
 
-  bool start(quint16 port, const QByteArray &tokenHash, Handler handler, QString *error = nullptr);
+  RestServer(const RestServer &) = delete;
+  RestServer &operator=(const RestServer &) = delete;
+
+  bool start(std::uint16_t port, const std::string &tokenHashHex, Handler handler,
+             std::string *error = nullptr);
   void stop();
   bool isRunning() const;
-  quint16 port() const;
-  void publishEvent(const QJsonObject &event);
+  std::uint16_t port() const;
+  void publishEvent(const JsonObj &event);
 
-signals:
-  void serverError(const QString &message);
+  nuski::Signal<std::string> serverError;
 
 private:
   struct EventStream {
     std::mutex mutex;
     std::condition_variable changed;
-    std::vector<QJsonObject> events;
+    std::deque<JsonObj> events;
     bool terminal = false;
+    bool closed = false;
+    std::uint64_t terminalOrder = 0;
   };
 
   std::unique_ptr<httplib::Server> m_server;
   std::thread m_thread;
   Handler m_handler;
-  QByteArray m_tokenHash;
-  quint16 m_port = 0;
-  std::atomic_bool m_stopping = false;
+  std::string m_tokenHashHex;
+  std::uint16_t m_port = 0;
+  std::atomic_bool m_stopping{false};
   mutable std::mutex m_streamsMutex;
   std::unordered_map<std::string, std::shared_ptr<EventStream>> m_streams;
+  std::uint64_t m_terminalCounter = 0;
 
   void configureRoutes();
-  std::shared_ptr<EventStream> streamFor(const QString &jobId);
+  std::shared_ptr<EventStream> streamFor(const std::string &jobId);
+  void evictTerminalStreamsLocked();
 };
 
 } // namespace CyberSnapper

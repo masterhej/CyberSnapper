@@ -1,89 +1,171 @@
 #include "core/ProjectStore.h"
 
 #include "core/Paths.h"
+#include "core/PlatformUtil.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonDocument>
-#include <QRegularExpression>
-#include <QSaveFile>
-#include <QSqlError>
-#include <QSqlQuery>
-#include <QVariant>
+#include <curl/curl.h>
+#include <nuski/core/fs.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <regex>
+#include <unordered_set>
+#include <utility>
 
 namespace CyberSnapper {
 
 namespace {
 
-QString compactJson(const QJsonValue &value) {
-  if (value.isArray()) return QString::fromUtf8(QJsonDocument(value.toArray()).toJson(QJsonDocument::Compact));
-  return QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));
+namespace fs = std::filesystem;
+using Step = SqliteStmt::StepResult;
+
+fs::path utf8Path(std::string_view text) {
+  return fs::path(std::u8string(text.begin(), text.end()));
 }
 
-QJsonArray parseArray(const QVariant &value) {
-  const auto doc = QJsonDocument::fromJson(value.toByteArray());
-  return doc.isArray() ? doc.array() : QJsonArray{};
+bool bindValue(SqliteStmt &stmt, int index, const std::string &value) {
+  return stmt.bindText(index, value);
 }
 
-QJsonObject queryJob(QSqlQuery &query) {
-  return {{"id", query.value("id").toString()},
-          {"projectId", query.value("project_id").toString()},
-          {"status", query.value("status").toString()},
-          {"source", query.value("source").toString()},
-          {"createdAt", query.value("created_at").toString()},
-          {"startedAt", query.value("started_at").toString()},
-          {"finishedAt", query.value("finished_at").toString()},
-          {"error", query.value("error").toString()},
-          {"completedArtifacts", query.value("completed_artifacts").toInt()},
-          {"failedArtifacts", query.value("failed_artifacts").toInt()},
-          {"request", QJsonDocument::fromJson(query.value("request_json").toByteArray()).object()}};
+bool bindValue(SqliteStmt &stmt, int index, int value) {
+  return stmt.bindInt(index, value);
 }
 
-bool hasColumn(QSqlDatabase database, const QString &table, const QString &column) {
-  QSqlQuery query(database);
-  if (!query.exec("PRAGMA table_info(" + table + ")")) return false;
-  while (query.next()) if (query.value("name").toString() == column) return true;
+bool bindValue(SqliteStmt &stmt, int index, std::int64_t value) {
+  return stmt.bindInt64(index, value);
+}
+
+bool bindValue(SqliteStmt &stmt, int index, double value) {
+  return stmt.bindDouble(index, value);
+}
+
+bool bindValue(SqliteStmt &stmt, int index, const std::optional<std::string> &value) {
+  return stmt.bindOptionalText(index, value);
+}
+
+std::optional<std::string> nullableText(const JsonObj &obj, std::string_view key) {
+  const auto *value = jsonFind(obj, key);
+  if (!value || value->type() != Json::Type::String) return std::nullopt;
+  return jsonValStr(*value);
+}
+
+// Always finish binding before stepping, including on reusable statements.
+template<class... Args>
+bool bindAll(SqliteStmt &stmt, std::string *error, const Args &...args) {
+  int index = 1;
+  if ((bindValue(stmt, index++, args) && ...)) return true;
+  if (error) *error = stmt.lastError();
   return false;
 }
 
-QJsonObject queryComparison(QSqlQuery &query) {
-  QJsonObject out = QJsonDocument::fromJson(query.value("metadata_json").toByteArray()).object();
-  out.insert("id", query.value("id").toString());
-  out.insert("jobId", query.value("job_id").toString());
-  out.insert("comparisonKey", query.value("comparison_key").toString());
-  out.insert("baselineArtifactId", query.value("baseline_artifact_id").toString());
-  out.insert("currentArtifactId", query.value("current_artifact_id").toString());
-  out.insert("status", query.value("status").toString());
-  out.insert("mismatchRatio", query.value("mismatch_ratio").toDouble());
-  out.insert("diffRelativePath", query.value("diff_relative_path").toString());
-  out.insert("createdAt", query.value("created_at").toString());
-  out.insert("url", query.value("target_url").toString());
-  out.insert("targetId", query.value("target_id").toString());
-  out.insert("targetName", query.value("target_name").toString());
-  out.insert("targetSetId", query.value("target_set_id").toString());
-  out.insert("targetSetName", query.value("target_set_name").toString());
-  out.insert("engine", query.value("engine").toString());
-  out.insert("viewportId", query.value("viewport_id").toString());
-  out.insert("viewportName", query.value("viewport_name").toString());
-  out.insert("captureMode", query.value("capture_mode").toString());
-  out.insert("format", query.value("format").toString());
-  out.insert("analysisWidth", query.value("analysis_width").toInt());
-  out.insert("analysisHeight", query.value("analysis_height").toInt());
-  out.insert("analysisScale", query.value("analysis_scale").toDouble());
-  out.insert("baselineRelativePath", query.value("baseline_relative_path").toString());
-  if (out.value("status").toString() == "matched") {
-    out.insert("review", QJsonValue::Null);
+template<class... Args>
+bool run(const SqliteDb &db, std::string *error, std::string_view sql, const Args &...args) {
+  auto stmt = db.prepare(sql, error);
+  return stmt && bindAll(stmt, error, args...) && stmt.exec(error);
+}
+
+bool removeRow(const SqliteDb &db, std::string_view sql, const std::string &id,
+               const char *missing, std::string *error) {
+  if (!run(db, error, sql, id)) return false;
+  if (db.changes() > 0) return true;
+  if (error) *error = missing;
+  return false;
+}
+
+JsonObj objectColumn(const SqliteStmt &stmt, int col) {
+  return jsonParseObj(stmt.columnText(col)).value_or(JsonObj{});
+}
+
+JsonArr arrayColumn(const SqliteStmt &stmt, int col) {
+  return jsonParseArr(stmt.columnText(col)).value_or(JsonArr{});
+}
+
+// ALTER TABLE appends columns, so upgraded databases can have different physical layouts.
+const std::string kJobs =
+    "SELECT id,project_id,status,source,created_at,started_at,finished_at,error,"
+    "completed_artifacts,failed_artifacts,request_json FROM jobs ";
+
+JsonObj queryJob(const SqliteStmt &stmt) {
+  return {{"id", stmt.columnText(0)}, {"projectId", stmt.columnText(1)},
+          {"status", stmt.columnText(2)}, {"source", stmt.columnText(3)},
+          {"createdAt", stmt.columnText(4)}, {"startedAt", stmt.columnText(5)},
+          {"finishedAt", stmt.columnText(6)}, {"error", stmt.columnText(7)},
+          {"completedArtifacts", stmt.columnInt(8)}, {"failedArtifacts", stmt.columnInt(9)},
+          {"request", objectColumn(stmt, 10)}};
+}
+
+const std::string kComparisons =
+    "SELECT c.id,c.job_id,c.comparison_key,c.baseline_artifact_id,c.current_artifact_id,"
+    "c.status,c.mismatch_ratio,c.diff_relative_path,c.created_at,c.target_url,c.target_id,"
+    "c.target_name,c.target_set_id,c.target_set_name,c.engine,c.viewport_id,c.viewport_name,"
+    "c.capture_mode,c.format,c.analysis_width,c.analysis_height,c.analysis_scale,"
+    "c.baseline_relative_path,c.metadata_json,r.status AS review_status,r.note AS review_note,"
+    "r.reviewed_at,r.updated_at AS review_updated_at,r.revision AS review_revision,r.promoted_artifact_id "
+    "FROM comparisons c LEFT JOIN comparison_reviews r ON r.comparison_id=c.id ";
+
+JsonObj queryComparison(const SqliteStmt &stmt) {
+  JsonObj out = objectColumn(stmt, 23);
+  out["id"] = stmt.columnText(0);
+  out["jobId"] = stmt.columnText(1);
+  out["comparisonKey"] = stmt.columnText(2);
+  out["baselineArtifactId"] = stmt.columnText(3);
+  out["currentArtifactId"] = stmt.columnText(4);
+  out["status"] = stmt.columnText(5);
+  out["mismatchRatio"] = stmt.columnDouble(6);
+  out["diffRelativePath"] = stmt.columnText(7);
+  out["createdAt"] = stmt.columnText(8);
+  out["url"] = stmt.columnText(9);
+  out["targetId"] = stmt.columnText(10);
+  out["targetName"] = stmt.columnText(11);
+  out["targetSetId"] = stmt.columnText(12);
+  out["targetSetName"] = stmt.columnText(13);
+  out["engine"] = stmt.columnText(14);
+  out["viewportId"] = stmt.columnText(15);
+  out["viewportName"] = stmt.columnText(16);
+  out["captureMode"] = stmt.columnText(17);
+  out["format"] = stmt.columnText(18);
+  out["analysisWidth"] = stmt.columnInt(19);
+  out["analysisHeight"] = stmt.columnInt(20);
+  out["analysisScale"] = stmt.columnDouble(21);
+  out["baselineRelativePath"] = stmt.columnText(22);
+  if (jsonStr(out, "status") == "matched") {
+    out["review"] = nullptr;
   } else {
-    const bool reviewed = !query.value("review_status").isNull();
-    out.insert("review", QJsonObject{{"status", reviewed ? query.value("review_status").toString() : "unreviewed"},
-                                     {"note", reviewed ? query.value("review_note").toString() : QString{}},
-                                     {"reviewedAt", reviewed ? query.value("reviewed_at").toString() : QString{}},
-                                     {"updatedAt", reviewed ? query.value("review_updated_at").toString() : QString{}},
-                                     {"revision", reviewed ? query.value("review_revision").toInt() : 0},
-                                     {"promotedArtifactId", reviewed ? query.value("promoted_artifact_id").toString() : QString{}}});
+    out["review"] = JsonObj{
+        {"status", stmt.isNull(24) ? "unreviewed" : stmt.columnText(24)},
+        {"note", stmt.columnOptionalText(25).value_or("")},
+        {"reviewedAt", stmt.columnOptionalText(26).value_or("")},
+        {"updatedAt", stmt.columnOptionalText(27).value_or("")},
+        {"revision", stmt.isNull(28) ? 0 : stmt.columnInt64(28)},
+        {"promotedArtifactId", stmt.columnOptionalText(29).value_or("")}};
   }
   return out;
+}
+
+bool recoverJobs(ProjectStore &store, const SqliteDb &db, std::string *error) {
+  SqliteTx tx(db, error);
+  if (!tx.active()) return false;
+  auto pending = db.prepare(
+      "SELECT id,(SELECT COALESCE(MAX(sequence),0)+1 FROM events WHERE job_id=jobs.id) "
+      "FROM jobs WHERE status IN ('preparing','running','cancelling')", error);
+  if (!pending) return false;
+  std::vector<std::pair<std::string, std::int64_t>> interrupted;
+  for (;;) {
+    const auto result = pending.step(error);
+    if (result == Step::Error) return false;
+    if (result == Step::Done) break;
+    interrupted.emplace_back(pending.columnText(0), pending.columnInt64(1));
+  }
+  for (const auto &[id, sequence] : interrupted) {
+    const std::string message = "Agent stopped before the job completed";
+    const JsonObj event{{"protocolVersion", 2}, {"sequence", sequence}, {"timestamp", utcNow()},
+                        {"type", "job_interrupted"}, {"jobId", id}, {"message", message}};
+    if (!store.updateJob(id, "interrupted", message) || !store.appendEvent(id, event)) {
+      if (error) *error = db.lastError();
+      return false;
+    }
+  }
+  return tx.commit(error);
 }
 
 } // namespace
@@ -91,148 +173,110 @@ QJsonObject queryComparison(QSqlQuery &query) {
 ProjectStore::ProjectStore() = default;
 
 ProjectStore::~ProjectStore() {
-  if (m_db.isValid()) m_db.close();
-  const QString connection = m_connectionName;
-  m_db = {};
-  if (!connection.isEmpty()) QSqlDatabase::removeDatabase(connection);
+  // Release the database before giving up ownership of the project directory.
+  m_db.close();
 }
 
-bool ProjectStore::open(const QString &root, QString *error) {
+bool ProjectStore::open(const std::string &root, std::string *error) {
   return openInternal(root, {}, false, error);
 }
 
-bool ProjectStore::create(const QString &root, const QString &requestedName, QString *error) {
+bool ProjectStore::create(const std::string &root, const std::string &requestedName, std::string *error) {
   return openInternal(root, requestedName, true, error);
 }
 
-bool ProjectStore::openInternal(const QString &root, const QString &requestedName,
-                                bool createProject, QString *error) {
+bool ProjectStore::openInternal(const std::string &root, const std::string &requestedName,
+                                bool createProject, std::string *error) {
   if (isOpen()) {
     if (error) *error = "Project store is already open";
     return false;
   }
-
-  m_root = QDir::cleanPath(QFileInfo(root).absoluteFilePath());
-  const QString manifestPath = QDir(m_root).filePath("project.cybersnapper.json");
-  QJsonObject manifest;
+  if (Platform::trim(root).empty() || root.find('\0') != std::string::npos) {
+    if (error) *error = "Invalid project folder";
+    return false;
+  }
+  std::error_code ec;
+  auto directory = fs::absolute(utf8Path(root), ec).lexically_normal();
+  if (ec) {
+    if (error) *error = "Invalid project folder";
+    return false;
+  }
+  if (!directory.has_filename() && directory != directory.root_path()) directory = directory.parent_path();
+  // Publish project state only after all initialization and recovery steps succeed.
+  ProjectStore pending;
+  pending.m_root = Platform::toGenericUtf8(directory);
+  const auto database = directory / ".cybersnapper/project.sqlite";
+  JsonObj manifest;
   if (createProject) {
-    QDir destination(m_root);
-    if (destination.exists() && !destination.entryList(QDir::AllEntries | QDir::NoDotAndDotDot).isEmpty()) {
-      if (error) *error = "A new project folder must be empty: " + m_root;
+    const bool exists = fs::exists(directory, ec);
+    if (ec || (exists && (!fs::is_directory(directory, ec) || !fs::is_empty(directory, ec)))) {
+      if (error) *error = "A new project folder must be empty: " + pending.m_root;
       return false;
     }
   } else {
-    QFile manifestFile(manifestPath);
-    if (!manifestFile.open(QIODevice::ReadOnly)) {
+    const auto bytes = Platform::readFileBytes(directory / "project.cybersnapper.json");
+    if (!bytes) {
       if (error) *error = "This folder is not a CyberSnapper 2 project (project.cybersnapper.json is missing)";
       return false;
     }
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(manifestFile.readAll(), &parseError);
-    manifest = document.object();
-    if (!document.isObject() || manifest.value("projectId").toString().isEmpty() ||
-        manifest.value("schemaVersion").toInt() != 1) {
-      if (error) *error = parseError.error == QJsonParseError::NoError
-          ? "This project manifest is invalid or unsupported"
-          : "Could not parse the project manifest: " + parseError.errorString();
+    std::string parseError;
+    auto parsed = jsonParseObj(*bytes, &parseError);
+    if (!parsed || jsonStr(*parsed, "projectId").empty() || jsonDouble(*parsed, "schemaVersion") != 1) {
+      if (error) *error = parseError.empty() ? "This project manifest is invalid or unsupported"
+                                             : "Could not parse the project manifest: " + parseError;
       return false;
     }
-    const QString databaseRelative = manifest.value("database").toString();
-    const QFileInfo databaseInfo(QDir(m_root).filePath(databaseRelative));
-    const QString databasePath = databaseInfo.canonicalFilePath();
-    const QString canonicalRoot = QFileInfo(m_root).canonicalFilePath();
-    const QString databaseFromRoot = canonicalRoot.isEmpty() || databasePath.isEmpty()
-        ? QString{} : QDir(canonicalRoot).relativeFilePath(databasePath);
-    if (databaseRelative.isEmpty() ||
-        canonicalRoot.isEmpty() || databasePath.isEmpty() ||
-        databaseFromRoot == ".." || databaseFromRoot.startsWith("../") ||
-        QDir::isAbsolutePath(databaseFromRoot) ||
-        !databaseInfo.isFile()) {
+    manifest = std::move(*parsed);
+    const auto relative = jsonStr(manifest, "database");
+    const auto declaredDatabase = directory / utf8Path(relative);
+    if (relative.empty() || relative.find('\0') != std::string::npos ||
+        !fs::is_regular_file(database, ec) || !Platform::isPathInsideRoot(directory, database) ||
+        !Platform::isPathInsideRoot(directory, declaredDatabase) ||
+        !fs::equivalent(declaredDatabase, database, ec)) {
       if (error) *error = "The project database is missing or outside the project folder";
       return false;
     }
   }
 
-  if (!Paths::ensureDirectory(m_root, error) ||
-      !Paths::ensureDirectory(QDir(m_root).filePath(".cybersnapper"), error) ||
-      !Paths::ensureDirectory(QDir(m_root).filePath(".cybersnapper/previews"), error) ||
-      !Paths::ensureDirectory(QDir(m_root).filePath(".cybersnapper/diffs"), error) ||
-      !Paths::ensureDirectory(QDir(m_root).filePath(".cybersnapper/logs"), error) ||
-      !Paths::ensureDirectory(QDir(m_root).filePath(".cybersnapper/tmp"), error) ||
-      !Paths::ensureDirectory(QDir(m_root).filePath(".cybersnapper/rulesets"), error) ||
-      !Paths::ensureDirectory(QDir(m_root).filePath("captures"), error) ||
-      !Paths::ensureDirectory(QDir(m_root).filePath("baselines"), error)) {
+  if (!Paths::ensureDirectory(pending.m_root, error)) return false;
+  for (const auto *subdir : {".cybersnapper", ".cybersnapper/previews", ".cybersnapper/diffs",
+                             ".cybersnapper/logs", ".cybersnapper/tmp", ".cybersnapper/rulesets",
+                             "captures", "baselines"}) {
+    if (!Paths::ensureDirectory(Platform::toGenericUtf8(directory / subdir), error)) return false;
+  }
+
+  pending.m_lock = std::make_unique<nuski::core::FileLock>(directory / ".cybersnapper/project.lock");
+  if (!pending.m_lock->lock(100)) {
+    if (error) *error = "Project is already open in another CyberSnapper agent: " + pending.m_root;
     return false;
   }
+  pending.m_projectId = createProject ? newId() : jsonStr(manifest, "projectId");
+  pending.m_projectName = createProject ? Platform::trim(requestedName) : jsonStr(manifest, "name");
+  if (pending.m_projectName.empty()) pending.m_projectName = Platform::toGenericUtf8(directory.filename());
+  if (pending.m_projectName.empty()) pending.m_projectName = "CyberSnapper Project";
+  pending.m_allowLocalhost = jsonBool(manifest, "allowLocalhost");
 
-  m_lock = std::make_unique<QLockFile>(QDir(m_root).filePath(".cybersnapper/project.lock"));
-  m_lock->setStaleLockTime(30000);
-  if (!m_lock->tryLock(100)) {
-    if (error) *error = QStringLiteral("Project is already open in another CyberSnapper agent: %1").arg(m_root);
+  if (!pending.m_db.open(database, error) || !pending.migrate(error) || !pending.writeManifest(error) ||
+      !recoverJobs(pending, pending.m_db, error) ||
+      (pending.profile().id.empty() && !pending.saveProfile(defaultProfile(), error))) {
     return false;
   }
-
-  if (!manifest.isEmpty()) {
-    m_projectId = manifest.value("projectId").toString();
-    m_projectName = manifest.value("name").toString();
-    m_allowLocalhost = manifest.value("allowLocalhost").toBool(false);
-  }
-  if (m_projectId.isEmpty()) m_projectId = newId();
-  if (m_projectName.isEmpty()) {
-    m_projectName = requestedName.trimmed();
-    if (m_projectName.isEmpty()) m_projectName = QFileInfo(m_root).fileName();
-    if (m_projectName.isEmpty()) m_projectName = "CyberSnapper Project";
-  }
-
-  m_connectionName = "cybersnapper-project-" + m_projectId;
-  m_db = QSqlDatabase::addDatabase("QSQLITE", m_connectionName);
-  m_db.setDatabaseName(QDir(m_root).filePath(".cybersnapper/project.sqlite"));
-  if (!m_db.open()) {
-    if (error) *error = m_db.lastError().text();
-    return false;
-  }
-  execute("PRAGMA foreign_keys = ON");
-  execute("PRAGMA journal_mode = WAL");
-  execute("PRAGMA synchronous = NORMAL");
-  if (!migrate(error) || !writeManifest(error)) return false;
-
-  QStringList interruptedIds;
-  QSqlQuery interrupted("SELECT id FROM jobs WHERE status IN ('preparing','running','cancelling')", m_db);
-  while (interrupted.next()) interruptedIds.append(interrupted.value(0).toString());
-  if (!interruptedIds.isEmpty()) {
-    if (!m_db.transaction()) { if (error) *error = m_db.lastError().text(); return false; }
-    bool recovered = true;
-    for (const QString &jobId : interruptedIds) {
-      QSqlQuery sequenceQuery(m_db);
-      sequenceQuery.prepare("SELECT COALESCE(MAX(sequence),0)+1 FROM events WHERE job_id=?");
-      sequenceQuery.addBindValue(jobId);
-      recovered = sequenceQuery.exec() && sequenceQuery.next();
-      if (!recovered) break;
-      const QJsonObject event{{"protocolVersion", 2}, {"sequence", sequenceQuery.value(0).toLongLong()},
-                              {"timestamp", utcNow()}, {"type", "job_interrupted"}, {"jobId", jobId},
-                              {"message", "Agent stopped before the job completed"}};
-      recovered = updateJob(jobId, "interrupted", event.value("message").toString()) && appendEvent(jobId, event);
-      if (!recovered) break;
-    }
-    if (!recovered || !m_db.commit()) {
-      if (error) *error = m_db.lastError().text();
-      m_db.rollback();
-      return false;
-    }
-  }
-
-  CaptureProfile existing = profile("default");
-  if (existing.id.isEmpty() && !saveProfile(defaultProfile(), error)) return false;
+  m_root = std::move(pending.m_root);
+  m_projectId = std::move(pending.m_projectId);
+  m_projectName = std::move(pending.m_projectName);
+  m_allowLocalhost = pending.m_allowLocalhost;
+  m_db = std::move(pending.m_db);
+  m_lock = std::move(pending.m_lock);
   return true;
 }
 
-bool ProjectStore::isOpen() const { return m_db.isValid() && m_db.isOpen(); }
-QString ProjectStore::root() const { return m_root; }
-QString ProjectStore::projectId() const { return m_projectId; }
-QString ProjectStore::projectName() const { return m_projectName; }
+bool ProjectStore::isOpen() const { return m_db.isOpen(); }
+std::string ProjectStore::root() const { return m_root; }
+std::string ProjectStore::projectId() const { return m_projectId; }
+std::string ProjectStore::projectName() const { return m_projectName; }
 bool ProjectStore::allowLocalhost() const { return m_allowLocalhost; }
 
-bool ProjectStore::setAllowLocalhost(bool allowed, QString *error) {
+bool ProjectStore::setAllowLocalhost(bool allowed, std::string *error) {
   if (m_allowLocalhost == allowed) return true;
   m_allowLocalhost = allowed;
   if (writeManifest(error)) return true;
@@ -240,15 +284,14 @@ bool ProjectStore::setAllowLocalhost(bool allowed, QString *error) {
   return false;
 }
 
-bool ProjectStore::execute(const QString &sql, QString *error) const {
-  QSqlQuery query(m_db);
-  if (query.exec(sql)) return true;
-  if (error) *error = query.lastError().text() + " — " + sql;
+bool ProjectStore::execute(const std::string &sql, std::string *error) const {
+  if (m_db.exec(sql, error)) return true;
+  if (error) *error += " — " + sql;
   return false;
 }
 
-bool ProjectStore::migrate(QString *error) {
-  const QStringList statements = {
+bool ProjectStore::migrate(std::string *error) {
+  static const std::string statements[] = {
       "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, json TEXT NOT NULL, updated_at TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT DEFAULT '', finished_at TEXT DEFAULT '', error TEXT DEFAULT '', completed_artifacts INTEGER DEFAULT 0, failed_artifacts INTEGER DEFAULT 0, request_json TEXT NOT NULL)",
@@ -266,28 +309,25 @@ bool ProjectStore::migrate(QString *error) {
       "CREATE TABLE IF NOT EXISTS comparison_reviews (comparison_id TEXT PRIMARY KEY, status TEXT NOT NULL CHECK(status IN ('unreviewed','accepted','ignored')), note TEXT NOT NULL DEFAULT '', reviewed_at TEXT DEFAULT '', updated_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, promoted_artifact_id TEXT DEFAULT '', FOREIGN KEY(comparison_id) REFERENCES comparisons(id) ON DELETE CASCADE)",
       "CREATE TABLE IF NOT EXISTS content_rulesets (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'custom' CHECK(kind IN ('custom','subscription')), source_url TEXT NOT NULL DEFAULT '', rules_text TEXT NOT NULL DEFAULT '', actions_json TEXT NOT NULL DEFAULT '[]', auto_update INTEGER NOT NULL DEFAULT 0, etag TEXT NOT NULL DEFAULT '', last_modified TEXT NOT NULL DEFAULT '', digest TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)",
   };
-  if (!m_db.transaction()) {
-    if (error) *error = m_db.lastError().text();
-    return false;
-  }
-  if (!execute(statements.first(), error)) { m_db.rollback(); return false; }
-  QSqlQuery existingVersion(m_db);
-  int schemaVersion = 0;
-  if (existingVersion.exec("SELECT value FROM metadata WHERE key='schemaVersion'") && existingVersion.next()) {
-    schemaVersion = existingVersion.value(0).toInt();
+  SqliteTx tx(m_db, error);
+  if (!tx.active() || !execute(statements[0], error)) return false;
+  std::int64_t schemaVersion = 0;
+  {
+    auto version = m_db.prepare("SELECT value FROM metadata WHERE key='schemaVersion'", error);
+    if (!version) return false;
+    const auto result = version.step(error);
+    if (result == Step::Error) return false;
+    if (result == Step::Row) schemaVersion = version.columnInt64(0);
   }
   if (schemaVersion > 5) {
-    if (error) *error = QStringLiteral("This project uses newer database schema %1").arg(schemaVersion);
-    m_db.rollback();
+    if (error) *error = "This project uses newer database schema " + std::to_string(schemaVersion);
     return false;
   }
-  for (const auto &statement : statements) {
-    if (!execute(statement, error)) {
-      m_db.rollback();
-      return false;
-    }
+  for (std::size_t i = 1; i < std::size(statements); ++i) {
+    if (!execute(statements[i], error)) return false;
   }
-  const QList<QPair<QString, QString>> additions{
+
+  static const std::pair<std::string, std::string> additions[] = {
       {"baselines", "relative_path TEXT DEFAULT ''"},
       {"artifacts", "target_id TEXT DEFAULT ''"}, {"artifacts", "target_name TEXT DEFAULT ''"},
       {"artifacts", "target_set_id TEXT DEFAULT ''"}, {"artifacts", "target_set_name TEXT DEFAULT ''"},
@@ -301,397 +341,365 @@ bool ProjectStore::migrate(QString *error) {
       {"schedules", "target_set_id TEXT DEFAULT ''"},
   };
   for (const auto &[table, definition] : additions) {
-    const QString column = definition.section(' ', 0, 0);
-    if (!hasColumn(m_db, table, column) && !execute("ALTER TABLE " + table + " ADD COLUMN " + definition, error)) {
-      m_db.rollback(); return false;
-    }
+    auto column = m_db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name=?", error);
+    if (!column || !bindAll(column, error, table, definition.substr(0, definition.find(' ')))) return false;
+    const auto result = column.step(error);
+    if (result == Step::Error) return false;
+    if (result == Step::Done && !execute("ALTER TABLE " + table + " ADD COLUMN " + definition, error))
+      return false;
   }
-  const QStringList indexes{
+  static const std::string indexes[] = {
       "CREATE INDEX IF NOT EXISTS comparisons_status_created_idx ON comparisons(status,created_at DESC,id DESC)",
       "CREATE INDEX IF NOT EXISTS comparisons_target_created_idx ON comparisons(target_set_id,created_at DESC,id DESC)",
       "CREATE INDEX IF NOT EXISTS comparison_reviews_status_idx ON comparison_reviews(status,updated_at DESC)",
       "CREATE INDEX IF NOT EXISTS jobs_status_created_idx ON jobs(status,created_at DESC)",
       "CREATE INDEX IF NOT EXISTS schedules_target_set_idx ON schedules(target_set_id)"};
-  for (const auto &statement : indexes) if (!execute(statement, error)) { m_db.rollback(); return false; }
+  for (const auto &statement : indexes) {
+    if (!execute(statement, error)) return false;
+  }
   if (schemaVersion < 4) {
     if (!execute("UPDATE artifacts SET target_id=COALESCE(json_extract(metadata_json,'$.targetId'),''),target_name=COALESCE(json_extract(metadata_json,'$.targetName'),''),target_set_id=COALESCE(json_extract(metadata_json,'$.targetSetId'),''),target_set_name=COALESCE(json_extract(metadata_json,'$.targetSetName'),'')", error) ||
         !execute("UPDATE comparisons SET target_url=COALESCE((SELECT target_url FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),target_id=COALESCE((SELECT target_id FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),target_name=COALESCE((SELECT target_name FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),target_set_id=COALESCE((SELECT target_set_id FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),target_set_name=COALESCE((SELECT target_set_name FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),engine=COALESCE((SELECT engine FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),viewport_id=COALESCE((SELECT viewport_id FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),viewport_name=COALESCE((SELECT viewport_name FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),capture_mode=COALESCE((SELECT capture_mode FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),''),format=COALESCE((SELECT format FROM artifacts WHERE artifacts.id=comparisons.current_artifact_id),'')", error)) {
-      m_db.rollback(); return false;
+      return false;
     }
   }
-  QSqlQuery version(m_db);
-  version.prepare("INSERT INTO metadata(key,value) VALUES('schemaVersion','5') ON CONFLICT(key) DO UPDATE SET value=excluded.value");
-  if (!version.exec() || !m_db.commit()) {
-    if (error) *error = version.lastError().text().isEmpty() ? m_db.lastError().text() : version.lastError().text();
-    return false;
-  }
-  return true;
+  return execute("INSERT INTO metadata(key,value) VALUES('schemaVersion','5') "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", error) && tx.commit(error);
 }
 
-bool ProjectStore::writeManifest(QString *error) {
-  QString createdAt = utcNow();
-  if (QFile existing(QDir(m_root).filePath("project.cybersnapper.json"));
-      existing.open(QIODevice::ReadOnly)) {
-    const QString preserved = QJsonDocument::fromJson(existing.readAll()).object().value("createdAt").toString();
-    if (!preserved.isEmpty()) createdAt = preserved;
-  }
-  QSaveFile file(QDir(m_root).filePath("project.cybersnapper.json"));
-  if (!file.open(QIODevice::WriteOnly)) {
-    if (error) *error = file.errorString();
-    return false;
-  }
-  const QJsonObject manifest{{"schemaVersion", 1},
-                             {"projectId", m_projectId},
-                             {"name", m_projectName},
-                             {"createdAt", createdAt},
-                             {"database", ".cybersnapper/project.sqlite"},
-                             {"captureRoot", "captures"},
-                             {"allowLocalhost", m_allowLocalhost}};
-  file.write(QJsonDocument(manifest).toJson(QJsonDocument::Indented));
-  if (file.commit()) return true;
-  if (error) *error = file.errorString();
-  return false;
+bool ProjectStore::writeManifest(std::string *error) {
+  const auto path = utf8Path(m_root) / "project.cybersnapper.json";
+  std::string createdAt;
+  if (auto existing = Platform::readFileBytes(path))
+    createdAt = jsonStr(parseObject(*existing), "createdAt");
+  if (createdAt.empty()) createdAt = utcNow();
+  const JsonObj manifest{{"schemaVersion", 1}, {"projectId", m_projectId}, {"name", m_projectName},
+                         {"createdAt", createdAt}, {"database", ".cybersnapper/project.sqlite"},
+                         {"captureRoot", "captures"}, {"allowLocalhost", m_allowLocalhost}};
+  return nuski::core::AtomicFile::write(path, jsonIndented(manifest) + "\n", error);
 }
 
-CaptureProfile ProjectStore::profile(const QString &id) const {
-  QSqlQuery query(m_db);
-  query.prepare("SELECT json FROM profiles WHERE id=?");
-  query.addBindValue(id);
-  if (!query.exec() || !query.next()) return CaptureProfile{};
-  return profileFromJson(QJsonDocument::fromJson(query.value(0).toByteArray()).object());
+CaptureProfile ProjectStore::profile(const std::string &id) const {
+  auto stmt = m_db.prepare("SELECT json FROM profiles WHERE id=?");
+  if (!stmt.bindText(1, id) || stmt.step() != Step::Row) return {};
+  return profileFromJson(parseObject(stmt.columnText(0)));
 }
 
-QJsonArray ProjectStore::profiles() const {
-  QJsonArray out;
-  QSqlQuery query("SELECT json FROM profiles ORDER BY name COLLATE NOCASE", m_db);
-  while (query.next()) out.append(toJson(profileFromJson(QJsonDocument::fromJson(query.value(0).toByteArray()).object())));
+JsonArr ProjectStore::profiles() const {
+  JsonArr out;
+  auto stmt = m_db.prepare("SELECT json FROM profiles ORDER BY name COLLATE NOCASE");
+  while (stmt.step() == Step::Row)
+    out.emplace_back(toJson(profileFromJson(parseObject(stmt.columnText(0)))));
   return out;
 }
 
-bool ProjectStore::saveProfile(const CaptureProfile &profileValue, QString *error) {
-  CaptureProfile normalized = profileFromJson(toJson(profileValue));
-  if (normalized.id.isEmpty()) normalized.id = newId();
-  QSqlQuery query(m_db);
-  query.prepare("INSERT INTO profiles(id,name,json,updated_at) VALUES(?,?,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET name=excluded.name,json=excluded.json,updated_at=excluded.updated_at");
-  query.addBindValue(normalized.id);
-  query.addBindValue(normalized.name);
-  query.addBindValue(compactJson(toJson(normalized)));
-  query.addBindValue(utcNow());
-  if (query.exec()) return true;
-  if (error) *error = query.lastError().text();
-  return false;
+bool ProjectStore::saveProfile(const CaptureProfile &profileValue, std::string *error) {
+  auto normalized = profileFromJson(toJson(profileValue));
+  if (normalized.id.empty()) normalized.id = newId();
+  return run(m_db, error,
+             "INSERT INTO profiles(id,name,json,updated_at) VALUES(?,?,?,?) "
+             "ON CONFLICT(id) DO UPDATE SET name=excluded.name,json=excluded.json,updated_at=excluded.updated_at",
+             normalized.id, normalized.name, jsonCompact(toJson(normalized)), utcNow());
 }
 
-bool ProjectStore::removeProfile(const QString &id, QString *error) {
+bool ProjectStore::removeProfile(const std::string &id, std::string *error) {
   if (id == "default") {
     if (error) *error = "The default profile cannot be removed";
     return false;
   }
-  QSqlQuery query(m_db);
-  query.prepare("DELETE FROM profiles WHERE id=?");
-  query.addBindValue(id);
-  if (query.exec() && query.numRowsAffected() > 0) return true;
-  if (error) *error = query.lastError().text().isEmpty() ? "Profile not found" : query.lastError().text();
-  return false;
+  return removeRow(m_db, "DELETE FROM profiles WHERE id=?", id, "Profile not found", error);
 }
 
 namespace {
 
-// Mirrors the structured-action bounds enforced by the worker in
-// worker/src/blocking.ts so rulesets saved on one side are always accepted by
-// the other.
-bool validStructuredAction(const QJsonObject &action) {
-  static const QRegularExpression domainPattern(QStringLiteral("^[a-z0-9*_.\\-]+$"));
-  static const QRegularExpression selectorPattern(
-      QStringLiteral("^[A-Za-z0-9_\\-.>#\\[\\]=|^$:*~\\s,\"']+$"));
-  const QJsonArray domains = action.value("domains").toArray();
-  if (domains.isEmpty() || domains.size() > 8) return false;
-  for (const auto &domain : domains) {
-    if (!domain.isString() || !domainPattern.match(domain.toString()).hasMatch()) return false;
-  }
-  const QString selector = action.value("selector").toString();
-  if (selector.isEmpty() || selector.size() > 200 || selector.contains("..") ||
-      !selectorPattern.match(selector).hasMatch()) {
-    return false;
-  }
-  const QString kind = action.value("action").toString();
-  if (kind != "click" && kind != "hide") return false;
-  const qint64 delayMs = static_cast<qint64>(action.value("delayMs").toDouble(-1));
-  if (delayMs < 0 || delayMs > 5000) return false;
-  return true;
-}
+const std::string kRulesets =
+    "SELECT id,name,kind,source_url,rules_text,actions_json,auto_update,etag,last_modified,digest,"
+    "updated_at FROM content_rulesets ";
 
-// A missing JSON string must bind as '' rather than SQL NULL.
-QString nonEmptyString(const QJsonValue &value) {
-  QString text = value.toString();
-  if (text.isNull()) text = QStringLiteral("");
-  return text;
+// Keep structured actions within the bounds enforced in worker/src/blocking.ts.
+bool validStructuredAction(const JsonObj &action) {
+  static const std::regex invalidDomainChar(R"([^a-z0-9*_.\-])");
+  static const std::regex selectorPattern(R"(^[A-Za-z0-9_\-.>#\[\]=|^$:*~\s,"']+$)");
+  const auto domains = jsonArr(action, "domains");
+  if (domains.empty() || domains.size() > 8) return false;
+  for (const auto &domain : domains) {
+    const auto text = jsonValStr(domain);
+    if (text.empty() || std::regex_search(text, invalidDomainChar)) return false;
+  }
+  const auto selector = jsonStr(action, "selector");
+  if (selector.empty() || selector.size() > 200 || selector.find("..") != std::string::npos ||
+      !std::regex_match(selector, selectorPattern)) return false;
+  const auto kind = jsonStr(action, "action");
+  if (kind != "click" && kind != "hide") return false;
+  const auto delayMs = jsonInt64(action, "delayMs", -1);
+  return delayMs >= 0 && delayMs <= 5000;
 }
 
 } // namespace
 
-QJsonObject ProjectStore::contentRulesetsRow(QSqlQuery &query) const {
-  return QJsonObject{{"id", query.value("id").toString()},
-                     {"name", query.value("name").toString()},
-                     {"kind", query.value("kind").toString()},
-                     {"sourceUrl", query.value("source_url").toString()},
-                     {"rulesText", query.value("rules_text").toString()},
-                     {"actions", parseArray(query.value("actions_json"))},
-                     {"autoUpdate", query.value("auto_update").toBool()},
-                     {"etag", query.value("etag").toString()},
-                     {"lastModified", query.value("last_modified").toString()},
-                     {"digest", query.value("digest").toString()},
-                     {"updatedAt", query.value("updated_at").toString()}};
+JsonObj ProjectStore::contentRulesetsRow(SqliteStmt &stmt) const {
+  return {{"id", stmt.columnText(0)}, {"name", stmt.columnText(1)}, {"kind", stmt.columnText(2)},
+          {"sourceUrl", stmt.columnText(3)}, {"rulesText", stmt.columnText(4)},
+          {"actions", arrayColumn(stmt, 5)}, {"autoUpdate", stmt.columnInt(6) != 0},
+          {"etag", stmt.columnText(7)}, {"lastModified", stmt.columnText(8)},
+          {"digest", stmt.columnText(9)}, {"updatedAt", stmt.columnText(10)}};
 }
 
-QJsonArray ProjectStore::contentRulesets() const {
-  QJsonArray out;
-  QSqlQuery query("SELECT * FROM content_rulesets ORDER BY name COLLATE NOCASE", m_db);
-  while (query.next()) out.append(contentRulesetsRow(query));
+JsonArr ProjectStore::contentRulesets() const {
+  JsonArr out;
+  auto stmt = m_db.prepare(kRulesets + "ORDER BY name COLLATE NOCASE");
+  while (stmt.step() == Step::Row) out.emplace_back(contentRulesetsRow(stmt));
   return out;
 }
 
-QJsonObject ProjectStore::contentRuleset(const QString &id) const {
-  QSqlQuery query(m_db);
-  query.prepare("SELECT * FROM content_rulesets WHERE id=?");
-  query.addBindValue(id);
-  if (!query.exec() || !query.next()) return {};
-  return contentRulesetsRow(query);
+JsonObj ProjectStore::contentRuleset(const std::string &id) const {
+  auto stmt = m_db.prepare(kRulesets + "WHERE id=?");
+  if (!stmt.bindText(1, id) || stmt.step() != Step::Row) return {};
+  return contentRulesetsRow(stmt);
 }
 
-QJsonObject ProjectStore::saveContentRuleset(const QJsonObject &rulesetValue, QString *error) {
-  QJsonObject normalized = rulesetValue;
-  const QString id = normalized.value("id").toString().trimmed();
-  const QString name = normalized.value("name").toString().trimmed().left(200);
-  if (name.isEmpty()) {
+JsonObj ProjectStore::saveContentRuleset(const JsonObj &value, std::string *error) {
+  auto id = Platform::trim(jsonStr(value, "id"));
+  const auto name = Platform::truncateUtf16Units(Platform::trim(jsonStr(value, "name")), 200);
+  if (name.empty()) {
     if (error) *error = "A ruleset name is required";
     return {};
   }
-  const QString kind = normalized.value("kind").toString("custom");
+  const auto kind = jsonStr(value, "kind", "custom");
   if (kind != "custom" && kind != "subscription") {
     if (error) *error = "Ruleset kind must be custom or subscription";
     return {};
   }
-  const QString rulesText = normalized.value("rulesText").toString();
-  if (rulesText.size() > 10 * 1024 * 1024) {
+  const auto rulesText = jsonStr(value, "rulesText");
+  constexpr std::size_t kMaxRules = 10 * 1024 * 1024;
+  if (rulesText.size() > kMaxRules) {
     if (error) *error = "A ruleset may not exceed 10 MiB of filter text";
     return {};
   }
-  QJsonArray actionsIn = normalized.value("actions").toArray();
-  if (actionsIn.size() > 200) {
+  const auto actions = jsonArr(value, "actions");
+  if (actions.size() > 200) {
     if (error) *error = "A ruleset may not define more than 200 actions";
     return {};
   }
-  QJsonArray actionsOut;
-  for (const auto &action : actionsIn) {
-    if (!validStructuredAction(action.toObject())) {
+  for (const auto &action : actions) {
+    if (!validStructuredAction(jsonValObj(action))) {
       if (error) *error = "A structured action is malformed or unsafe";
       return {};
     }
-    actionsOut.append(action);
   }
-  if (kind == "custom" && rulesText.trimmed().isEmpty() && actionsOut.isEmpty()) {
+  if (kind == "custom" && actions.empty() && Platform::trim(rulesText).empty()) {
     if (error) *error = "A custom ruleset needs at least one rule or action";
     return {};
   }
-  const QString resolvedId = id.isEmpty() ? newId() : id;
-  QSqlQuery query(m_db);
-  query.prepare("INSERT INTO content_rulesets(id,name,kind,source_url,rules_text,actions_json,"
-                "auto_update,etag,last_modified,digest,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                "name=excluded.name,kind=excluded.kind,source_url=excluded.source_url,"
-                "rules_text=excluded.rules_text,actions_json=excluded.actions_json,"
-                "auto_update=excluded.auto_update,etag=excluded.etag,last_modified=excluded.last_modified,"
-                "digest=excluded.digest,updated_at=excluded.updated_at");
-  query.addBindValue(resolvedId);
-  query.addBindValue(name);
-  query.addBindValue(kind);
-  query.addBindValue(nonEmptyString(normalized.value("sourceUrl")));
-  query.addBindValue(nonEmptyString(rulesText));
-  query.addBindValue(compactJson(actionsOut));
-  query.addBindValue(normalized.value("autoUpdate").toBool(false) ? 1 : 0);
-  query.addBindValue(nonEmptyString(normalized.value("etag")));
-  query.addBindValue(nonEmptyString(normalized.value("lastModified")));
-  query.addBindValue(nonEmptyString(normalized.value("digest")));
-  query.addBindValue(utcNow());
-  if (query.exec()) {
-    normalized.insert("id", resolvedId);
-    return normalized;
+  if (id.empty()) id = newId();
+  if (!run(m_db, error,
+           "INSERT INTO content_rulesets(id,name,kind,source_url,rules_text,actions_json,"
+           "auto_update,etag,last_modified,digest,updated_at) "
+           "VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+           "name=excluded.name,kind=excluded.kind,source_url=excluded.source_url,"
+           "rules_text=excluded.rules_text,actions_json=excluded.actions_json,"
+           "auto_update=excluded.auto_update,etag=excluded.etag,last_modified=excluded.last_modified,"
+           "digest=excluded.digest,updated_at=excluded.updated_at",
+           id, name, kind, jsonStr(value, "sourceUrl"), rulesText, jsonCompact(actions),
+           jsonBool(value, "autoUpdate") ? 1 : 0, jsonStr(value, "etag"), jsonStr(value, "lastModified"),
+           jsonStr(value, "digest"), utcNow())) return {};
+  JsonObj normalized = value;
+  normalized["id"] = id;
+  return normalized;
+}
+
+bool ProjectStore::removeContentRuleset(const std::string &id, std::string *error) {
+  return removeRow(m_db, "DELETE FROM content_rulesets WHERE id=?", id, "Ruleset not found", error);
+}
+
+namespace {
+
+JsonObj targetSetRow(const SqliteStmt &stmt) {
+  return {{"id", stmt.columnText(0)}, {"name", stmt.columnText(1)},
+          {"description", stmt.columnText(2)}, {"revision", stmt.columnInt(3)},
+          {"createdAt", stmt.columnText(4)}, {"updatedAt", stmt.columnText(5)}};
+}
+
+std::string urlPart(CURLU *url, CURLUPart part) {
+  char *raw = nullptr;
+  if (curl_url_get(url, part, &raw, 0) != CURLUE_OK) return {};
+  std::unique_ptr<char, decltype(&curl_free)> text(raw, curl_free);
+  return text.get();
+}
+
+// Parse locally. The URL API removes dot segments without resolving or fetching the host.
+std::string normalizeTargetUrl(std::string input) {
+  input = Platform::trim(input);
+  if (input.empty() || input.find('\0') != std::string::npos) return {};
+  if (input.find("://") == std::string::npos) input.insert(0, "https://");
+  const auto authority = input.find("://") + 3;
+  const auto end = input.find_first_of("/?#", authority);
+  if (end == authority) return {};
+  const bool hasPath = end != std::string::npos && input[end] == '/';
+  std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(curl_url(), curl_url_cleanup);
+  if (!url || curl_url_set(url.get(), CURLUPART_URL, input.c_str(), CURLU_DISALLOW_USER) != CURLUE_OK)
+    return {};
+  const auto scheme = Platform::toLowerAscii(urlPart(url.get(), CURLUPART_SCHEME));
+  const auto host = Platform::toLowerAscii(urlPart(url.get(), CURLUPART_HOST));
+  if ((scheme != "http" && scheme != "https") || host.empty()) return {};
+  if (curl_url_set(url.get(), CURLUPART_HOST, host.c_str(), 0) != CURLUE_OK ||
+      curl_url_set(url.get(), CURLUPART_FRAGMENT, nullptr, 0) != CURLUE_OK) return {};
+  auto normalized = urlPart(url.get(), CURLUPART_URL);
+  // A bare origin is stored without libcurl's implicit trailing slash.
+  if (!hasPath) {
+    const auto delimiter = normalized.find_first_of("/?", scheme.size() + 3);
+    if (delimiter != std::string::npos && normalized[delimiter] == '/') normalized.erase(delimiter, 1);
   }
-  if (error) *error = query.lastError().text();
-  return {};
+  return normalized;
 }
 
-bool ProjectStore::removeContentRuleset(const QString &id, QString *error) {
-  QSqlQuery query(m_db);
-  query.prepare("DELETE FROM content_rulesets WHERE id=?");
-  query.addBindValue(id);
-  if (query.exec() && query.numRowsAffected() > 0) return true;
-  if (error) *error = query.lastError().text().isEmpty() ? "Ruleset not found" : query.lastError().text();
-  return false;
-}
+} // namespace
 
-QJsonArray ProjectStore::targetSets() const {
-  QJsonArray out;
-  QSqlQuery query(m_db);
-  query.prepare("SELECT s.*,COUNT(t.id) AS target_count,SUM(CASE WHEN t.enabled=1 THEN 1 ELSE 0 END) AS enabled_count "
-                "FROM target_sets s LEFT JOIN targets t ON t.target_set_id=s.id "
-                "GROUP BY s.id ORDER BY s.name COLLATE NOCASE");
-  if (!query.exec()) return out;
-  while (query.next()) {
-    out.append(QJsonObject{{"id", query.value("id").toString()}, {"name", query.value("name").toString()},
-                           {"description", query.value("description").toString()},
-                           {"revision", query.value("revision").toInt()},
-                           {"targetCount", query.value("target_count").toInt()},
-                           {"enabledCount", query.value("enabled_count").toInt()},
-                           {"createdAt", query.value("created_at").toString()},
-                           {"updatedAt", query.value("updated_at").toString()}});
+JsonArr ProjectStore::targetSets() const {
+  JsonArr out;
+  auto stmt = m_db.prepare(
+      "SELECT s.id,s.name,s.description,s.revision,s.created_at,s.updated_at,COUNT(t.id),"
+      "SUM(CASE WHEN t.enabled=1 THEN 1 ELSE 0 END) FROM target_sets s "
+      "LEFT JOIN targets t ON t.target_set_id=s.id GROUP BY s.id ORDER BY s.name COLLATE NOCASE");
+  while (stmt.step() == Step::Row) {
+    auto row = targetSetRow(stmt);
+    row["targetCount"] = stmt.columnInt(6);
+    row["enabledCount"] = stmt.columnInt(7);
+    out.emplace_back(std::move(row));
   }
   return out;
 }
 
-QJsonObject ProjectStore::targetSet(const QString &id) const {
-  QSqlQuery query(m_db);
-  query.prepare("SELECT * FROM target_sets WHERE id=?");
-  query.addBindValue(id);
-  if (!query.exec() || !query.next()) return {};
-  QJsonObject out{{"id", query.value("id").toString()}, {"name", query.value("name").toString()},
-                  {"description", query.value("description").toString()},
-                  {"revision", query.value("revision").toInt()},
-                  {"createdAt", query.value("created_at").toString()},
-                  {"updatedAt", query.value("updated_at").toString()}};
-  QJsonArray targetsValue;
-  QSqlQuery targetsQuery(m_db);
-  targetsQuery.prepare("SELECT * FROM targets WHERE target_set_id=? ORDER BY position,id");
-  targetsQuery.addBindValue(id);
-  if (targetsQuery.exec()) while (targetsQuery.next()) {
-    targetsValue.append(QJsonObject{{"id", targetsQuery.value("id").toString()},
-                                    {"label", targetsQuery.value("label").toString()},
-                                    {"url", targetsQuery.value("url").toString()},
-                                    {"enabled", targetsQuery.value("enabled").toBool()},
-                                    {"position", targetsQuery.value("position").toInt()}});
+JsonObj ProjectStore::targetSet(const std::string &id) const {
+  auto stmt = m_db.prepare("SELECT id,name,description,revision,created_at,updated_at FROM target_sets WHERE id=?");
+  if (!stmt.bindText(1, id) || stmt.step() != Step::Row) return {};
+  auto out = targetSetRow(stmt);
+  auto targets = m_db.prepare("SELECT id,label,url,enabled,position FROM targets WHERE target_set_id=? ORDER BY position,id");
+  if (!targets.bindText(1, id)) return {};
+  JsonArr entries;
+  while (targets.step() == Step::Row) {
+    entries.emplace_back(JsonObj{{"id", targets.columnText(0)}, {"label", targets.columnText(1)},
+                                 {"url", targets.columnText(2)}, {"enabled", targets.columnInt(3) != 0},
+                                 {"position", targets.columnInt(4)}});
   }
-  out.insert("targets", targetsValue);
+  out["targets"] = std::move(entries);
   return out;
 }
 
-QJsonObject ProjectStore::saveTargetSet(const QJsonObject &value, QString *error) {
-  const QString id = value.value("id").toString().isEmpty() ? newId() : value.value("id").toString();
-  const QString now = utcNow();
-  QString description = value.value("description").toString().trimmed();
-  if (description.isNull()) description = QStringLiteral("");
-  QSqlQuery current(m_db);
-  current.prepare("SELECT revision,created_at FROM target_sets WHERE id=?");
-  current.addBindValue(id);
-  const bool exists = current.exec() && current.next();
-  const int revision = exists ? current.value(0).toInt() + 1 : 1;
-  const QString createdAt = exists ? current.value(1).toString() : now;
-  if (!m_db.transaction()) { if (error) *error = m_db.lastError().text(); return {}; }
-  QSqlQuery setQuery(m_db);
-  setQuery.prepare("INSERT INTO target_sets(id,name,description,revision,created_at,updated_at) VALUES(?,?,?,?,?,?) "
-                   "ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,revision=excluded.revision,updated_at=excluded.updated_at");
-  setQuery.addBindValue(id);
-  setQuery.addBindValue(value.value("name").toString().trimmed());
-  setQuery.addBindValue(description);
-  setQuery.addBindValue(revision);
-  setQuery.addBindValue(createdAt);
-  setQuery.addBindValue(now);
-  bool ok = setQuery.exec();
-  QSqlQuery clear(m_db);
-  clear.prepare("DELETE FROM targets WHERE target_set_id=?");
-  clear.addBindValue(id);
-  ok = ok && clear.exec();
+JsonObj ProjectStore::saveTargetSet(const JsonObj &value, std::string *error) {
+  auto id = jsonStr(value, "id");
+  if (id.empty()) id = newId();
+  const auto name = Platform::truncateUtf16Units(Platform::trim(jsonStr(value, "name")), 256);
+  if (name.empty()) {
+    if (error) *error = "A target set name is required";
+    return {};
+  }
+  const auto targets = jsonArr(value, "targets");
+  if (targets.size() > 1000) {
+    if (error) *error = "A target set may contain at most 1,000 targets";
+    return {};
+  }
+  struct TargetRow {
+    std::string id;
+    std::string label;
+    std::string url;
+    bool enabled;
+  };
+  std::vector<TargetRow> rows;
+  rows.reserve(targets.size());
+  std::unordered_set<std::string> seen;
+  for (const auto &entry : targets) {
+    const auto target = jsonValObj(entry);
+    auto url = normalizeTargetUrl(jsonStr(target, "url"));
+    if (url.empty()) {
+      if (error) *error = "Targets require valid HTTP or HTTPS URLs without credentials";
+      return {};
+    }
+    if (!seen.insert(url).second) {
+      if (error) *error = "A target set cannot contain duplicate URLs";
+      return {};
+    }
+    auto targetId = jsonStr(target, "id");
+    if (targetId.empty()) targetId = newId();
+    rows.push_back({std::move(targetId), Platform::trim(jsonStr(target, "label")),
+                    std::move(url), jsonBool(target, "enabled", true)});
+  }
+
+  const auto description = Platform::trim(jsonStr(value, "description"));
+  SqliteTx tx(m_db, error);
+  if (!tx.active()) return {};
+  const auto now = utcNow();
+  if (!run(m_db, error,
+           "INSERT INTO target_sets(id,name,description,revision,created_at,updated_at) VALUES(?,?,?,1,?,?) "
+           "ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,"
+           "revision=target_sets.revision+1,updated_at=excluded.updated_at",
+           id, name, description, now, now) ||
+      !run(m_db, error, "DELETE FROM targets WHERE target_set_id=?", id)) return {};
+
+  auto insert = m_db.prepare(
+      "INSERT INTO targets(id,target_set_id,position,label,url,enabled) VALUES(?,?,?,?,?,?)", error);
+  if (!insert) return {};
   int position = 0;
-  for (const auto &entry : value.value("targets").toArray()) {
-    const QJsonObject target = entry.toObject();
-    QSqlQuery targetQuery(m_db);
-    targetQuery.prepare("INSERT INTO targets(id,target_set_id,position,label,url,enabled) VALUES(?,?,?,?,?,?)");
-    targetQuery.addBindValue(target.value("id").toString(newId()));
-    targetQuery.addBindValue(id);
-    targetQuery.addBindValue(position++);
-    QString label = target.value("label").toString().trimmed();
-    if (label.isNull()) label = QStringLiteral("");
-    targetQuery.addBindValue(label);
-    targetQuery.addBindValue(target.value("url").toString().trimmed());
-    targetQuery.addBindValue(target.value("enabled").toBool(true) ? 1 : 0);
-    ok = ok && targetQuery.exec();
-    if (!ok) { if (error) *error = targetQuery.lastError().text(); break; }
+  for (const auto &row : rows) {
+    if (!bindAll(insert, error, row.id, id, position++, row.label, row.url, row.enabled ? 1 : 0) ||
+        !insert.exec(error)) return {};
+    insert.reset();
   }
-  if (!ok || !m_db.commit()) {
-    if (error && error->isEmpty()) *error = setQuery.lastError().text().isEmpty() ? m_db.lastError().text() : setQuery.lastError().text();
-    m_db.rollback(); return {};
-  }
+  if (!tx.commit(error)) return {};
   return targetSet(id);
 }
 
-bool ProjectStore::removeTargetSet(const QString &id, QString *error) {
-  QSqlQuery dependencies(m_db);
-  dependencies.prepare("SELECT name FROM schedules WHERE target_set_id=? ORDER BY name");
-  dependencies.addBindValue(id);
-  QStringList names;
-  if (dependencies.exec()) while (dependencies.next()) names.append(dependencies.value(0).toString());
-  if (!names.isEmpty()) {
-    if (error) *error = "Target set is used by: " + names.join(", ");
+bool ProjectStore::removeTargetSet(const std::string &id, std::string *error) {
+  SqliteTx tx(m_db, error);
+  if (!tx.active()) return false;
+  auto deps = m_db.prepare("SELECT name FROM schedules WHERE target_set_id=? ORDER BY name", error);
+  if (!deps || !bindAll(deps, error, id)) return false;
+  std::vector<std::string> names;
+  for (;;) {
+    const auto result = deps.step(error);
+    if (result == Step::Error) return false;
+    if (result == Step::Done) break;
+    names.push_back(deps.columnText(0));
+  }
+  if (!names.empty()) {
+    if (error) *error = "Target set is used by: " + Platform::join(names, ", ");
     return false;
   }
-  QSqlQuery query(m_db);
-  query.prepare("DELETE FROM target_sets WHERE id=?");
-  query.addBindValue(id);
-  if (query.exec() && query.numRowsAffected() > 0) return true;
-  if (error) *error = query.lastError().text().isEmpty() ? "Target set not found" : query.lastError().text();
-  return false;
+  return removeRow(m_db, "DELETE FROM target_sets WHERE id=?", id, "Target set not found", error) &&
+         tx.commit(error);
 }
 
-bool ProjectStore::insertJob(const JobRequest &request, QString *error) {
-  if (!m_db.transaction()) {
-    if (error) *error = m_db.lastError().text();
+bool ProjectStore::insertJob(const JobRequest &request, std::string *error) {
+  SqliteTx tx(m_db, error);
+  if (!tx.active()) return false;
+  const auto createdAt = utcNow();
+  if (!run(m_db, error,
+           "INSERT INTO jobs(id,project_id,status,source,created_at,request_json) VALUES(?,?,'queued',?,?,?)",
+           request.id, m_projectId, request.source, createdAt, jsonCompact(toJson(request)))) return false;
+  const JsonObj queued{{"protocolVersion", 2}, {"sequence", 1}, {"timestamp", createdAt},
+                       {"type", "job_queued"}, {"jobId", request.id}, {"status", "queued"}};
+  if (!appendEvent(request.id, queued)) {
+    if (error) *error = m_db.lastError();
     return false;
   }
-  const QString createdAt = utcNow();
-  QSqlQuery query(m_db);
-  query.prepare("INSERT INTO jobs(id,project_id,status,source,created_at,request_json) VALUES(?,?,?,?,?,?)");
-  query.addBindValue(request.id);
-  query.addBindValue(m_projectId);
-  query.addBindValue("queued");
-  query.addBindValue(request.source);
-  query.addBindValue(createdAt);
-  query.addBindValue(compactJson(toJson(request)));
-  const QJsonObject queued{{"protocolVersion", 2}, {"sequence", 1}, {"timestamp", createdAt},
-                           {"type", "job_queued"}, {"jobId", request.id}, {"status", "queued"}};
-  if (query.exec() && appendEvent(request.id, queued) && m_db.commit()) return true;
-  if (error) *error = query.lastError().text().isEmpty() ? m_db.lastError().text() : query.lastError().text();
-  m_db.rollback();
-  return false;
+  return tx.commit(error);
 }
 
-bool ProjectStore::updateJob(const QString &jobId, const QString &status, const QString &error,
+bool ProjectStore::updateJob(const std::string &jobId, const std::string &status, const std::string &error,
                              int completedDelta, int failedDelta) {
-  const QString normalized = normalizedJobStatus(status);
-  QSqlQuery query(m_db);
-  query.prepare("UPDATE jobs SET status=?, error=CASE WHEN ?='' THEN error ELSE ? END, "
-                "started_at=CASE WHEN ?='running' AND started_at='' THEN ? ELSE started_at END, "
-                "finished_at=CASE WHEN ? IN ('succeeded','partial','failed','cancelled','interrupted') THEN ? ELSE finished_at END, "
-                "completed_artifacts=completed_artifacts+?, failed_artifacts=failed_artifacts+? WHERE id=?");
-  query.addBindValue(normalized);
-  query.addBindValue(error);
-  query.addBindValue(error);
-  query.addBindValue(normalized);
-  query.addBindValue(utcNow());
-  query.addBindValue(normalized);
-  query.addBindValue(utcNow());
-  query.addBindValue(completedDelta);
-  query.addBindValue(failedDelta);
-  query.addBindValue(jobId);
-  return query.exec();
+  return run(m_db, nullptr,
+             "UPDATE jobs SET status=?1, error=CASE WHEN ?2='' THEN error ELSE ?2 END, "
+             "started_at=CASE WHEN ?1='running' AND started_at='' THEN ?3 ELSE started_at END, "
+             "finished_at=CASE WHEN ?1 IN ('succeeded','partial','failed','cancelled','interrupted') "
+             "THEN ?3 ELSE finished_at END, completed_artifacts=completed_artifacts+?4, "
+             "failed_artifacts=failed_artifacts+?5 WHERE id=?6",
+             normalizedJobStatus(status), error, utcNow(), completedDelta, failedDelta, jobId);
 }
 
-bool ProjectStore::applyWorkerEvent(const QString &jobId, const QJsonObject &event, QString *error) {
-  if (!m_db.transaction()) {
-    if (error) *error = m_db.lastError().text();
-    return false;
-  }
-  const QString type = event.value("type").toString();
+bool ProjectStore::applyWorkerEvent(const std::string &jobId, const JsonObj &event, std::string *error) {
+  SqliteTx tx(m_db, error);
+  if (!tx.active()) return false;
+  const auto type = jsonStr(event, "type");
   bool ok = true;
   if (type == "job_queued") {
     ok = updateJob(jobId, "queued");
@@ -701,399 +709,324 @@ bool ProjectStore::applyWorkerEvent(const QString &jobId, const QJsonObject &eve
     ok = updateJob(jobId, "running");
   } else if (type == "job_cancelling") {
     ok = updateJob(jobId, "cancelling");
-  } else if (type == "artifact_completed") {
-    ok = insertArtifact(jobId, event.value("artifact").toObject()) &&
-         updateJob(jobId, "running", {}, 1, 0);
-  } else if (type == "artifact_failed") {
-    ok = insertArtifact(jobId, event.value("artifact").toObject()) &&
-         updateJob(jobId, "running", {}, 0, 1);
+  } else if (type == "artifact_completed" || type == "artifact_failed") {
+    const bool completed = type == "artifact_completed";
+    ok = insertArtifact(jobId, jsonObj(event, "artifact")) &&
+         updateJob(jobId, "running", {}, completed ? 1 : 0, completed ? 0 : 1);
   } else if (type == "comparison_completed") {
-    ok = insertComparison(event.value("comparison").toObject());
-  } else if (type == "job_succeeded" || type == "job_partial" ||
-             type == "job_failed" || type == "job_cancelled" || type == "job_interrupted") {
-    const QString status = type == "job_succeeded" ? "succeeded" :
-                           type == "job_partial" ? "partial" :
-                           type == "job_cancelled" ? "cancelled" :
-                           type == "job_interrupted" ? "interrupted" : "failed";
-    ok = updateJob(jobId, status, event.value("message").toString());
+    ok = insertComparison(jsonObj(event, "comparison"));
+  } else if (type == "job_succeeded" || type == "job_partial" || type == "job_failed" ||
+             type == "job_cancelled" || type == "job_interrupted") {
+    ok = updateJob(jobId, type.substr(4), jsonStr(event, "message"));
   }
-  ok = ok && appendEvent(jobId, event);
-  if (ok && m_db.commit()) return true;
-  if (error) *error = m_db.lastError().text();
-  m_db.rollback();
-  return false;
-}
-
-QJsonObject ProjectStore::job(const QString &jobId) const {
-  QSqlQuery query(m_db);
-  query.prepare("SELECT * FROM jobs WHERE id=?");
-  query.addBindValue(jobId);
-  if (!query.exec() || !query.next()) return {};
-  QJsonObject out = queryJob(query);
-  out.insert("artifacts", artifacts(jobId));
-  return out;
-}
-
-QJsonArray ProjectStore::jobs(int limit) const {
-  QJsonArray out;
-  QSqlQuery query(m_db);
-  query.prepare("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?");
-  query.addBindValue(qBound(1, limit, 5000));
-  if (!query.exec()) return out;
-  while (query.next()) out.append(queryJob(query));
-  return out;
-}
-
-QJsonArray ProjectStore::queuedJobs() const {
-  QJsonArray out;
-  QSqlQuery query(m_db);
-  query.prepare("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at ASC, id ASC");
-  if (!query.exec()) return out;
-  while (query.next()) out.append(queryJob(query));
-  return out;
-}
-
-bool ProjectStore::appendEvent(const QString &jobId, const QJsonObject &event) {
-  QSqlQuery query(m_db);
-  query.prepare("INSERT INTO events(job_id,sequence,type,created_at,event_json) VALUES(?,?,?,?,?)");
-  query.addBindValue(jobId);
-  query.addBindValue(event.value("sequence").toVariant().toLongLong());
-  query.addBindValue(event.value("type").toString());
-  query.addBindValue(event.value("timestamp").toString(utcNow()));
-  query.addBindValue(compactJson(event));
-  return query.exec();
-}
-
-QJsonArray ProjectStore::events(const QString &jobId, qint64 afterSequence) const {
-  QJsonArray out;
-  QSqlQuery query(m_db);
-  query.prepare("SELECT event_json FROM events WHERE job_id=? AND sequence>? ORDER BY sequence ASC");
-  query.addBindValue(jobId);
-  query.addBindValue(afterSequence);
-  if (!query.exec()) return out;
-  while (query.next()) out.append(QJsonDocument::fromJson(query.value(0).toByteArray()).object());
-  return out;
-}
-
-bool ProjectStore::insertArtifact(const QString &jobId, const QJsonObject &artifactValue) {
-  QJsonObject artifact = artifactValue;
-  const QString id = artifact.value("id").toString(newId());
-  QSqlQuery query(m_db);
-  query.prepare("INSERT OR REPLACE INTO artifacts(id,job_id,target_url,target_id,target_name,target_set_id,target_set_name,engine,viewport_id,viewport_name,capture_mode,format,relative_path,width,height,sha256,status,error,created_at,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-  query.addBindValue(id);
-  query.addBindValue(jobId);
-  query.addBindValue(artifact.value("url").toString());
-  query.addBindValue(artifact.value("targetId").toString());
-  query.addBindValue(artifact.value("targetName").toString());
-  query.addBindValue(artifact.value("targetSetId").toString());
-  query.addBindValue(artifact.value("targetSetName").toString());
-  query.addBindValue(artifact.value("engine").toString());
-  query.addBindValue(artifact.value("viewportId").toString());
-  query.addBindValue(artifact.value("viewportName").toString());
-  query.addBindValue(artifact.value("captureMode").toString());
-  query.addBindValue(artifact.value("format").toString());
-  query.addBindValue(artifact.value("relativePath").toString());
-  query.addBindValue(artifact.value("width").toInt());
-  query.addBindValue(artifact.value("height").toInt());
-  query.addBindValue(artifact.value("sha256").toString());
-  query.addBindValue(artifact.value("status").toString("succeeded"));
-  query.addBindValue(artifact.value("error").toString());
-  query.addBindValue(artifact.value("createdAt").toString(utcNow()));
-  artifact.insert("id", id);
-  query.addBindValue(compactJson(artifact));
-  return query.exec();
-}
-
-QJsonArray ProjectStore::artifacts(const QString &jobId) const {
-  QJsonArray out;
-  QSqlQuery query(m_db);
-  if (jobId.isEmpty()) {
-    query.prepare("SELECT metadata_json FROM artifacts ORDER BY created_at DESC LIMIT 2000");
-  } else {
-    query.prepare("SELECT metadata_json FROM artifacts WHERE job_id=? ORDER BY created_at ASC");
-    query.addBindValue(jobId);
+  if (!ok || !appendEvent(jobId, event)) {
+    if (error) *error = m_db.lastError();
+    return false;
   }
-  if (!query.exec()) return out;
-  while (query.next()) out.append(QJsonDocument::fromJson(query.value(0).toByteArray()).object());
+  return tx.commit(error);
+}
+
+JsonObj ProjectStore::job(const std::string &jobId) const {
+  auto stmt = m_db.prepare(kJobs + "WHERE id=?");
+  if (!stmt.bindText(1, jobId) || stmt.step() != Step::Row) return {};
+  auto out = queryJob(stmt);
+  out["artifacts"] = artifacts(jobId);
   return out;
 }
 
-QJsonObject ProjectStore::artifact(const QString &artifactId) const {
-  QSqlQuery query(m_db);
-  query.prepare("SELECT metadata_json FROM artifacts WHERE id=?");
-  query.addBindValue(artifactId);
-  if (!query.exec() || !query.next()) return {};
-  return QJsonDocument::fromJson(query.value(0).toByteArray()).object();
+JsonArr ProjectStore::jobs(int limit) const {
+  JsonArr out;
+  auto stmt = m_db.prepare(kJobs + "ORDER BY created_at DESC LIMIT ?");
+  if (!stmt.bindInt(1, std::clamp(limit, 1, 5000))) return {};
+  while (stmt.step() == Step::Row) out.emplace_back(queryJob(stmt));
+  return out;
 }
 
-bool ProjectStore::upsertSchedule(const QJsonObject &schedule, QString *error) {
-  const QString id = schedule.value("id").toString(newId());
-  QSqlQuery query(m_db);
-  query.prepare("INSERT INTO schedules(id,name,enabled,profile_id,target_set_id,urls_json,recurrence_json,last_run,next_run,last_status,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,profile_id=excluded.profile_id,target_set_id=excluded.target_set_id,urls_json=excluded.urls_json,recurrence_json=excluded.recurrence_json,last_run=excluded.last_run,next_run=excluded.next_run,last_status=excluded.last_status,updated_at=excluded.updated_at");
-  query.addBindValue(id);
-  query.addBindValue(schedule.value("name").toString("Schedule"));
-  query.addBindValue(schedule.value("enabled").toBool(true) ? 1 : 0);
-  query.addBindValue(schedule.value("profileId").toString("default"));
-  query.addBindValue(schedule.value("targetSetId").toString());
-  query.addBindValue(compactJson(schedule.value("urls")));
-  query.addBindValue(compactJson(schedule.value("recurrence")));
-  query.addBindValue(schedule.value("lastRun").toString());
-  query.addBindValue(schedule.value("nextRun").toString());
-  query.addBindValue(schedule.value("lastStatus").toString());
-  query.addBindValue(utcNow());
-  if (query.exec()) return true;
-  if (error) *error = query.lastError().text();
-  return false;
+JsonArr ProjectStore::queuedJobs() const {
+  JsonArr out;
+  auto stmt = m_db.prepare(kJobs + "WHERE status='queued' ORDER BY created_at ASC, id ASC");
+  while (stmt.step() == Step::Row) out.emplace_back(queryJob(stmt));
+  return out;
 }
 
-bool ProjectStore::removeSchedule(const QString &scheduleId) {
-  QSqlQuery query(m_db);
-  query.prepare("DELETE FROM schedules WHERE id=?");
-  query.addBindValue(scheduleId);
-  return query.exec();
+bool ProjectStore::appendEvent(const std::string &jobId, const JsonObj &event) {
+  const auto *type = jsonFind(event, "type");
+  if (!type || type->type() != Json::Type::String) return false;
+  return run(m_db, nullptr, "INSERT INTO events(job_id,sequence,type,created_at,event_json) VALUES(?,?,?,?,?)",
+             jobId, jsonInt64(event, "sequence"), jsonValStr(*type),
+             jsonStr(event, "timestamp", utcNow()), jsonCompact(event));
 }
 
-QJsonArray ProjectStore::schedules(bool enabledOnly) const {
-  QJsonArray out;
-  QString sql = "SELECT * FROM schedules";
+JsonArr ProjectStore::events(const std::string &jobId, std::int64_t afterSequence) const {
+  JsonArr out;
+  auto stmt = m_db.prepare("SELECT event_json FROM events WHERE job_id=? AND sequence>? ORDER BY sequence ASC");
+  if (!bindAll(stmt, nullptr, jobId, afterSequence)) return {};
+  while (stmt.step() == Step::Row) out.emplace_back(parseObject(stmt.columnText(0)));
+  return out;
+}
+
+bool ProjectStore::insertArtifact(const std::string &jobId, const JsonObj &artifactValue) {
+  auto artifact = artifactValue;
+  const auto id = jsonStr(artifact, "id", newId());
+  artifact["id"] = id;
+  return run(m_db, nullptr,
+             "INSERT OR REPLACE INTO artifacts(id,job_id,target_url,target_id,target_name,target_set_id,"
+             "target_set_name,engine,viewport_id,viewport_name,capture_mode,format,relative_path,width,"
+             "height,sha256,status,error,created_at,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             id, jobId, jsonStr(artifact, "url"), jsonStr(artifact, "targetId"),
+             jsonStr(artifact, "targetName"), jsonStr(artifact, "targetSetId"),
+             jsonStr(artifact, "targetSetName"), jsonStr(artifact, "engine"),
+             jsonStr(artifact, "viewportId"), jsonStr(artifact, "viewportName"),
+             jsonStr(artifact, "captureMode"), jsonStr(artifact, "format"), jsonStr(artifact, "relativePath"),
+             jsonInt(artifact, "width"), jsonInt(artifact, "height"), jsonStr(artifact, "sha256"),
+             jsonStr(artifact, "status", "succeeded"), jsonStr(artifact, "error"),
+             jsonStr(artifact, "createdAt", utcNow()), jsonCompact(artifact));
+}
+
+JsonArr ProjectStore::artifacts(const std::string &jobId) const {
+  JsonArr out;
+  auto stmt = m_db.prepare(jobId.empty()
+      ? "SELECT metadata_json FROM artifacts ORDER BY created_at DESC LIMIT 2000"
+      : "SELECT metadata_json FROM artifacts WHERE job_id=? ORDER BY created_at ASC");
+  if (!jobId.empty() && !stmt.bindText(1, jobId)) return {};
+  while (stmt.step() == Step::Row) out.emplace_back(parseObject(stmt.columnText(0)));
+  return out;
+}
+
+JsonObj ProjectStore::artifact(const std::string &artifactId) const {
+  auto stmt = m_db.prepare("SELECT metadata_json FROM artifacts WHERE id=?");
+  if (!stmt.bindText(1, artifactId) || stmt.step() != Step::Row) return {};
+  return parseObject(stmt.columnText(0));
+}
+
+bool ProjectStore::upsertSchedule(const JsonObj &schedule, std::string *error) {
+  return run(m_db, error,
+             "INSERT INTO schedules(id,name,enabled,profile_id,target_set_id,urls_json,recurrence_json,"
+             "last_run,next_run,last_status,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+             "ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,"
+             "profile_id=excluded.profile_id,target_set_id=excluded.target_set_id,urls_json=excluded.urls_json,"
+             "recurrence_json=excluded.recurrence_json,last_run=excluded.last_run,next_run=excluded.next_run,"
+             "last_status=excluded.last_status,updated_at=excluded.updated_at",
+             jsonStr(schedule, "id", newId()), jsonStr(schedule, "name", "Schedule"),
+             jsonBool(schedule, "enabled", true) ? 1 : 0, jsonStr(schedule, "profileId", "default"),
+             jsonStr(schedule, "targetSetId"), jsonCompact(jsonArr(schedule, "urls")),
+             jsonCompact(jsonObj(schedule, "recurrence")), jsonStr(schedule, "lastRun"),
+             jsonStr(schedule, "nextRun"), jsonStr(schedule, "lastStatus"), utcNow());
+}
+
+bool ProjectStore::removeSchedule(const std::string &scheduleId) {
+  return run(m_db, nullptr, "DELETE FROM schedules WHERE id=?", scheduleId);
+}
+
+JsonArr ProjectStore::schedules(bool enabledOnly) const {
+  JsonArr out;
+  std::string sql = "SELECT id,name,enabled,profile_id,target_set_id,urls_json,recurrence_json,"
+                    "last_run,next_run,last_status FROM schedules";
   if (enabledOnly) sql += " WHERE enabled=1";
-  sql += " ORDER BY next_run ASC";
-  QSqlQuery query(sql, m_db);
-  while (query.next()) {
-    out.append(QJsonObject{{"id", query.value("id").toString()},
-                           {"name", query.value("name").toString()},
-                           {"enabled", query.value("enabled").toBool()},
-                           {"profileId", query.value("profile_id").toString()},
-                           {"targetSetId", query.value("target_set_id").toString()},
-                           {"urls", parseArray(query.value("urls_json"))},
-                           {"recurrence", parseObject(query.value("recurrence_json"))},
-                           {"lastRun", query.value("last_run").toString()},
-                           {"nextRun", query.value("next_run").toString()},
-                           {"lastStatus", query.value("last_status").toString()}});
+  auto stmt = m_db.prepare(sql + " ORDER BY next_run ASC");
+  while (stmt.step() == Step::Row) {
+    out.emplace_back(JsonObj{{"id", stmt.columnText(0)}, {"name", stmt.columnText(1)},
+                             {"enabled", stmt.columnInt(2) != 0}, {"profileId", stmt.columnText(3)},
+                             {"targetSetId", stmt.columnText(4)}, {"urls", arrayColumn(stmt, 5)},
+                             {"recurrence", parseObject(stmt.columnText(6))}, {"lastRun", stmt.columnText(7)},
+                             {"nextRun", stmt.columnText(8)}, {"lastStatus", stmt.columnText(9)}});
   }
   return out;
 }
 
-bool ProjectStore::updateScheduleRun(const QString &scheduleId, const QString &lastRun,
-                                     const QString &nextRun, const QString &lastStatus) {
-  QSqlQuery query(m_db);
-  query.prepare("UPDATE schedules SET last_run=?,next_run=?,last_status=?,updated_at=? WHERE id=?");
-  query.addBindValue(lastRun);
-  query.addBindValue(nextRun);
-  query.addBindValue(lastStatus);
-  query.addBindValue(utcNow());
-  query.addBindValue(scheduleId);
-  return query.exec();
+bool ProjectStore::updateScheduleRun(const std::string &scheduleId, const std::string &lastRun,
+                                     const std::string &nextRun, const std::string &lastStatus) {
+  return run(m_db, nullptr,
+             "UPDATE schedules SET last_run=?,next_run=?,last_status=?,updated_at=? WHERE id=?",
+             lastRun, nextRun, lastStatus, utcNow(), scheduleId);
 }
 
-bool ProjectStore::setBaseline(const QString &key, const QString &artifactId, const QString &relativePath) {
-  QSqlQuery query(m_db);
-  query.prepare("INSERT INTO baselines(comparison_key,artifact_id,relative_path,updated_at) VALUES(?,?,?,?) "
-                "ON CONFLICT(comparison_key) DO UPDATE SET artifact_id=excluded.artifact_id,relative_path=excluded.relative_path,updated_at=excluded.updated_at");
-  query.addBindValue(key);
-  query.addBindValue(artifactId);
-  query.addBindValue(relativePath);
-  query.addBindValue(utcNow());
-  return query.exec();
+namespace {
+
+const std::string kBaselines =
+    "SELECT b.comparison_key,b.artifact_id,b.relative_path,b.updated_at,a.metadata_json "
+    "FROM baselines b LEFT JOIN artifacts a ON a.id=b.artifact_id ";
+
+JsonObj baselineRow(const SqliteStmt &stmt) {
+  auto artifact = stmt.isNull(4) ? JsonObj{} : objectColumn(stmt, 4);
+  const auto relativePath = stmt.columnText(2);
+  if (!relativePath.empty()) artifact["relativePath"] = relativePath;
+  return {{"comparisonKey", stmt.columnText(0)}, {"artifactId", stmt.columnText(1)},
+          {"relativePath", relativePath}, {"updatedAt", stmt.columnText(3)},
+          {"artifact", std::move(artifact)}};
 }
 
-QJsonObject ProjectStore::baseline(const QString &key) const {
-  QSqlQuery query(m_db);
-  query.prepare("SELECT b.comparison_key,b.artifact_id,b.relative_path,b.updated_at,a.metadata_json FROM baselines b LEFT JOIN artifacts a ON a.id=b.artifact_id WHERE b.comparison_key=?");
-  query.addBindValue(key);
-  if (!query.exec() || !query.next()) return {};
-  QJsonObject artifactValue = parseObject(query.value(4));
-  const QString relativePath = query.value(2).toString();
-  if (!relativePath.isEmpty()) artifactValue.insert("relativePath", relativePath);
-  return {{"comparisonKey", query.value(0).toString()},
-          {"artifactId", query.value(1).toString()},
-          {"relativePath", relativePath},
-          {"updatedAt", query.value(3).toString()},
-          {"artifact", artifactValue}};
+} // namespace
+
+bool ProjectStore::setBaseline(const std::string &key, const std::string &artifactId,
+                               const std::string &relativePath) {
+  return run(m_db, nullptr,
+             "INSERT INTO baselines(comparison_key,artifact_id,relative_path,updated_at) VALUES(?,?,?,?) "
+             "ON CONFLICT(comparison_key) DO UPDATE SET artifact_id=excluded.artifact_id,"
+             "relative_path=excluded.relative_path,updated_at=excluded.updated_at",
+             key, artifactId, relativePath, utcNow());
 }
 
-QJsonArray ProjectStore::baselines() const {
-  QJsonArray out;
-  QSqlQuery query("SELECT comparison_key FROM baselines ORDER BY updated_at DESC", m_db);
-  while (query.next()) out.append(baseline(query.value(0).toString()));
+JsonObj ProjectStore::baseline(const std::string &key) const {
+  auto stmt = m_db.prepare(kBaselines + "WHERE b.comparison_key=?");
+  if (!stmt.bindText(1, key) || stmt.step() != Step::Row) return {};
+  return baselineRow(stmt);
+}
+
+JsonArr ProjectStore::baselines() const {
+  JsonArr out;
+  auto stmt = m_db.prepare(kBaselines + "ORDER BY b.updated_at DESC");
+  while (stmt.step() == Step::Row) out.emplace_back(baselineRow(stmt));
   return out;
 }
 
-bool ProjectStore::removeBaseline(const QString &key, QString *error) {
-  QSqlQuery query(m_db);
-  query.prepare("DELETE FROM baselines WHERE comparison_key=?");
-  query.addBindValue(key);
-  if (query.exec() && query.numRowsAffected() > 0) return true;
-  if (error) *error = query.lastError().text().isEmpty() ? "Baseline not found" : query.lastError().text();
-  return false;
+bool ProjectStore::removeBaseline(const std::string &key, std::string *error) {
+  return removeRow(m_db, "DELETE FROM baselines WHERE comparison_key=?", key, "Baseline not found", error);
 }
 
-bool ProjectStore::insertComparison(const QJsonObject &comparison) {
-  QSqlQuery query(m_db);
-  query.prepare("INSERT OR REPLACE INTO comparisons(id,job_id,comparison_key,baseline_artifact_id,current_artifact_id,status,mismatch_ratio,diff_relative_path,created_at,target_url,target_id,target_name,target_set_id,target_set_name,engine,viewport_id,viewport_name,capture_mode,format,analysis_width,analysis_height,analysis_scale,baseline_relative_path,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-  query.addBindValue(comparison.value("id").toString(newId()));
-  query.addBindValue(comparison.value("jobId").toString());
-  query.addBindValue(comparison.value("comparisonKey").toString());
-  query.addBindValue(comparison.value("baselineArtifactId").toString());
-  query.addBindValue(comparison.value("currentArtifactId").toString());
-  query.addBindValue(comparison.value("status").toString());
-  query.addBindValue(comparison.value("mismatchRatio").toDouble());
-  query.addBindValue(comparison.value("diffRelativePath").toString());
-  query.addBindValue(comparison.value("createdAt").toString(utcNow()));
-  query.addBindValue(comparison.value("url").toString());
-  query.addBindValue(comparison.value("targetId").toString());
-  query.addBindValue(comparison.value("targetName").toString());
-  query.addBindValue(comparison.value("targetSetId").toString());
-  query.addBindValue(comparison.value("targetSetName").toString());
-  query.addBindValue(comparison.value("engine").toString());
-  query.addBindValue(comparison.value("viewportId").toString());
-  query.addBindValue(comparison.value("viewportName").toString());
-  query.addBindValue(comparison.value("captureMode").toString());
-  query.addBindValue(comparison.value("format").toString());
-  query.addBindValue(comparison.value("analysisWidth").toInt());
-  query.addBindValue(comparison.value("analysisHeight").toInt());
-  query.addBindValue(comparison.value("analysisScale").toDouble(1.0));
-  query.addBindValue(comparison.value("baselineRelativePath").toString());
-  query.addBindValue(compactJson(comparison));
-  return query.exec();
+bool ProjectStore::insertComparison(const JsonObj &comparison) {
+  return run(m_db, nullptr,
+             "INSERT OR REPLACE INTO comparisons(id,job_id,comparison_key,baseline_artifact_id,"
+             "current_artifact_id,status,mismatch_ratio,diff_relative_path,created_at,target_url,"
+             "target_id,target_name,target_set_id,target_set_name,engine,viewport_id,viewport_name,"
+             "capture_mode,format,analysis_width,analysis_height,analysis_scale,baseline_relative_path,"
+             "metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             jsonStr(comparison, "id", newId()), jsonStr(comparison, "jobId"),
+             jsonStr(comparison, "comparisonKey"), nullableText(comparison, "baselineArtifactId"),
+             nullableText(comparison, "currentArtifactId"), jsonStr(comparison, "status"),
+             jsonDouble(comparison, "mismatchRatio"), jsonStr(comparison, "diffRelativePath"),
+             jsonStr(comparison, "createdAt", utcNow()), jsonStr(comparison, "url"),
+             jsonStr(comparison, "targetId"), jsonStr(comparison, "targetName"),
+             jsonStr(comparison, "targetSetId"), jsonStr(comparison, "targetSetName"),
+             jsonStr(comparison, "engine"), jsonStr(comparison, "viewportId"),
+             jsonStr(comparison, "viewportName"), jsonStr(comparison, "captureMode"),
+             jsonStr(comparison, "format"), jsonInt(comparison, "analysisWidth"),
+             jsonInt(comparison, "analysisHeight"), jsonDouble(comparison, "analysisScale", 1.0),
+             jsonStr(comparison, "baselineRelativePath"), jsonCompact(comparison));
 }
 
-QJsonArray ProjectStore::comparisons(const QString &jobId) const {
-  QJsonArray out;
-  QSqlQuery query(m_db);
-  const QString columns = "SELECT c.*,r.status AS review_status,r.note AS review_note,r.reviewed_at,r.updated_at AS review_updated_at,r.revision AS review_revision,r.promoted_artifact_id ";
-  if (jobId.isEmpty()) {
-    query.prepare(columns + "FROM comparisons c LEFT JOIN comparison_reviews r ON r.comparison_id=c.id ORDER BY c.created_at DESC,c.id DESC LIMIT 2000");
-  } else {
-    query.prepare(columns + "FROM comparisons c LEFT JOIN comparison_reviews r ON r.comparison_id=c.id WHERE c.job_id=? ORDER BY c.created_at ASC,c.id ASC");
-    query.addBindValue(jobId);
+JsonArr ProjectStore::comparisons(const std::string &jobId) const {
+  JsonArr out;
+  auto stmt = m_db.prepare(kComparisons + (jobId.empty()
+      ? "ORDER BY c.created_at DESC,c.id DESC LIMIT 2000"
+      : "WHERE c.job_id=? ORDER BY c.created_at ASC,c.id ASC"));
+  if (!jobId.empty() && !stmt.bindText(1, jobId)) return {};
+  while (stmt.step() == Step::Row) out.emplace_back(queryComparison(stmt));
+  return out;
+}
+
+JsonObj ProjectStore::comparison(const std::string &id) const {
+  auto stmt = m_db.prepare(kComparisons + "WHERE c.id=?");
+  if (!stmt.bindText(1, id) || stmt.step() != Step::Row) return {};
+  return queryComparison(stmt);
+}
+
+namespace {
+
+// Hold the write transaction across both optimistic checks and all resulting writes.
+JsonObj saveReview(ProjectStore &store, const SqliteDb &db, const std::string &comparisonId,
+                   const std::string &status, const std::string &note, int expectedRevision,
+                   const std::string *baselinePath, bool force, std::string *error) {
+  SqliteTx tx(db, error);
+  if (!tx.active()) return {};
+  const auto selected = store.comparison(comparisonId);
+  if (selected.empty()) {
+    if (error) *error = "Comparison not found";
+    return {};
   }
-  if (!query.exec()) return out;
-  while (query.next()) out.append(queryComparison(query));
-  return out;
+  const auto result = jsonStr(selected, "status");
+  if (result == "matched" || (baselinePath && result == "error")) {
+    if (error) *error = baselinePath ? "This comparison cannot be accepted as a baseline"
+                                     : "Matched comparisons do not need review";
+    return {};
+  }
+  const auto revision = jsonInt64(jsonObj(selected, "review"), "revision");
+  if (expectedRevision >= 0 && revision != expectedRevision) {
+    if (error) *error = "Review changed since it was loaded";
+    return {};
+  }
+
+  std::optional<std::string> promoted;
+  if (baselinePath) {
+    const auto key = jsonStr(selected, "comparisonKey");
+    if (!force && jsonStr(store.baseline(key), "artifactId") != jsonStr(selected, "baselineArtifactId")) {
+      if (error) *error = "The baseline changed since this comparison was created";
+      return {};
+    }
+    promoted = jsonStr(selected, "currentArtifactId");
+    if (!store.setBaseline(key, *promoted, *baselinePath)) {
+      if (error) *error = db.lastError();
+      return {};
+    }
+  }
+
+  const auto now = utcNow();
+  std::optional<std::string> reviewedAt;
+  if (status != "unreviewed") reviewedAt = now;
+  if (!run(db, error,
+           "INSERT INTO comparison_reviews(comparison_id,status,note,reviewed_at,updated_at,revision,"
+           "promoted_artifact_id) VALUES(?,?,?,?,?,1,?) ON CONFLICT(comparison_id) DO UPDATE SET "
+           "status=excluded.status,note=excluded.note,reviewed_at=excluded.reviewed_at,"
+           "updated_at=excluded.updated_at,revision=comparison_reviews.revision+1,"
+           "promoted_artifact_id=COALESCE(excluded.promoted_artifact_id,comparison_reviews.promoted_artifact_id)",
+           comparisonId, status, Platform::truncateUtf16Units(note, 4096), reviewedAt, now, promoted))
+    return {};
+  auto updated = store.comparison(comparisonId);
+  if (updated.empty() || !tx.commit(error)) return {};
+  return updated;
 }
 
-QJsonObject ProjectStore::comparison(const QString &id) const {
-  QSqlQuery query(m_db);
-  query.prepare("SELECT c.*,r.status AS review_status,r.note AS review_note,r.reviewed_at,r.updated_at AS review_updated_at,r.revision AS review_revision,r.promoted_artifact_id "
-                "FROM comparisons c LEFT JOIN comparison_reviews r ON r.comparison_id=c.id WHERE c.id=?");
-  query.addBindValue(id);
-  return query.exec() && query.next() ? queryComparison(query) : QJsonObject{};
-}
+} // namespace
 
-QJsonObject ProjectStore::setComparisonReview(const QString &comparisonId, const QString &status,
-                                              const QString &note, int expectedRevision,
-                                              QString *error) {
-  if (!QStringList{"unreviewed", "accepted", "ignored"}.contains(status)) {
+JsonObj ProjectStore::setComparisonReview(const std::string &comparisonId, const std::string &status,
+                                          const std::string &note, int expectedRevision,
+                                          std::string *error) {
+  if (status != "unreviewed" && status != "accepted" && status != "ignored") {
     if (error) *error = "Review status must be unreviewed, accepted, or ignored";
     return {};
   }
-  const QJsonObject selected = comparison(comparisonId);
-  if (selected.isEmpty()) { if (error) *error = "Comparison not found"; return {}; }
-  if (selected.value("status").toString() == "matched") {
-    if (error) *error = "Matched comparisons do not need review";
-    return {};
-  }
-  const int revision = selected.value("review").toObject().value("revision").toInt();
-  if (expectedRevision >= 0 && revision != expectedRevision) {
-    if (error) *error = "Review changed since it was loaded";
-    return {};
-  }
-  QSqlQuery query(m_db);
-  query.prepare("INSERT INTO comparison_reviews(comparison_id,status,note,reviewed_at,updated_at,revision,promoted_artifact_id) VALUES(?,?,?,?,?,?,?) "
-                "ON CONFLICT(comparison_id) DO UPDATE SET status=excluded.status,note=excluded.note,reviewed_at=excluded.reviewed_at,updated_at=excluded.updated_at,revision=excluded.revision,promoted_artifact_id=CASE WHEN excluded.promoted_artifact_id='' THEN comparison_reviews.promoted_artifact_id ELSE excluded.promoted_artifact_id END");
-  const QString now = utcNow();
-  QString normalizedNote = note.left(4096);
-  if (normalizedNote.isNull()) normalizedNote = QStringLiteral("");
-  query.addBindValue(comparisonId);
-  query.addBindValue(status);
-  query.addBindValue(normalizedNote);
-  query.addBindValue(status == "unreviewed" ? QString{} : now);
-  query.addBindValue(now);
-  query.addBindValue(revision + 1);
-  query.addBindValue(QString{});
-  if (!query.exec()) { if (error) *error = query.lastError().text(); return {}; }
-  return comparison(comparisonId);
+  return saveReview(*this, m_db, comparisonId, status, note, expectedRevision, nullptr, false, error);
 }
 
-QJsonObject ProjectStore::acceptComparison(const QString &comparisonId, const QString &baselineRelativePath,
-                                           const QString &note, int expectedRevision, bool force,
-                                           QString *error) {
-  const QJsonObject selected = comparison(comparisonId);
-  if (selected.isEmpty()) { if (error) *error = "Comparison not found"; return {}; }
-  if (selected.value("status").toString() == "matched" || selected.value("status").toString() == "error") {
-    if (error) *error = "This comparison cannot be accepted as a baseline";
-    return {};
-  }
-  const int revision = selected.value("review").toObject().value("revision").toInt();
-  if (expectedRevision >= 0 && revision != expectedRevision) {
-    if (error) *error = "Review changed since it was loaded";
-    return {};
-  }
-  const QString key = selected.value("comparisonKey").toString();
-  const QString currentArtifact = selected.value("currentArtifactId").toString();
-  const QString expectedBaseline = selected.value("baselineArtifactId").toString();
-  const QJsonObject activeBaseline = baseline(key);
-  if (!force && activeBaseline.value("artifactId").toString() != expectedBaseline) {
-    if (error) *error = "The baseline changed since this comparison was created";
-    return {};
-  }
-  if (!m_db.transaction()) { if (error) *error = m_db.lastError().text(); return {}; }
-  QSqlQuery baselineQuery(m_db);
-  baselineQuery.prepare("INSERT INTO baselines(comparison_key,artifact_id,relative_path,updated_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT(comparison_key) DO UPDATE SET artifact_id=excluded.artifact_id,relative_path=excluded.relative_path,updated_at=excluded.updated_at");
-  baselineQuery.addBindValue(key); baselineQuery.addBindValue(currentArtifact);
-  baselineQuery.addBindValue(baselineRelativePath); baselineQuery.addBindValue(utcNow());
-  QSqlQuery reviewQuery(m_db);
-  reviewQuery.prepare("INSERT INTO comparison_reviews(comparison_id,status,note,reviewed_at,updated_at,revision,promoted_artifact_id) VALUES(?,?,?,?,?,?,?) "
-                      "ON CONFLICT(comparison_id) DO UPDATE SET status=excluded.status,note=excluded.note,reviewed_at=excluded.reviewed_at,updated_at=excluded.updated_at,revision=excluded.revision,promoted_artifact_id=excluded.promoted_artifact_id");
-  const QString now = utcNow();
-  QString normalizedNote = note.left(4096);
-  if (normalizedNote.isNull()) normalizedNote = QStringLiteral("");
-  reviewQuery.addBindValue(comparisonId); reviewQuery.addBindValue("accepted");
-  reviewQuery.addBindValue(normalizedNote); reviewQuery.addBindValue(now); reviewQuery.addBindValue(now);
-  reviewQuery.addBindValue(revision + 1); reviewQuery.addBindValue(currentArtifact);
-  if (!baselineQuery.exec() || !reviewQuery.exec() || !m_db.commit()) {
-    if (error) *error = !baselineQuery.lastError().text().isEmpty() ? baselineQuery.lastError().text() :
-                        !reviewQuery.lastError().text().isEmpty() ? reviewQuery.lastError().text() : m_db.lastError().text();
-    m_db.rollback(); return {};
-  }
-  return comparison(comparisonId);
+JsonObj ProjectStore::acceptComparison(const std::string &comparisonId, const std::string &baselineRelativePath,
+                                       const std::string &note, int expectedRevision, bool force,
+                                       std::string *error) {
+  return saveReview(*this, m_db, comparisonId, "accepted", note, expectedRevision,
+                    &baselineRelativePath, force, error);
 }
 
-QJsonObject ProjectStore::dashboard() const {
-  auto scalar = [this](const QString &sql) {
-    QSqlQuery query(m_db);
-    return query.exec(sql) && query.next() ? query.value(0).toInt() : 0;
+JsonObj ProjectStore::dashboard() const {
+  auto scalar = [this](std::string_view sql) {
+    auto stmt = m_db.prepare(sql);
+    return stmt.step() == Step::Row ? stmt.columnInt(0) : 0;
   };
-  QJsonObject out{{"activeJobs", scalar("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','preparing','running','cancelling')")},
+  JsonObj out{{"activeJobs", scalar("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','preparing','running','cancelling')")},
                   {"failedRuns", scalar("SELECT COUNT(*) FROM jobs WHERE status IN ('failed','partial','interrupted') AND created_at>=datetime('now','-7 days')")},
                   {"needsReview", scalar("SELECT COUNT(*) FROM comparisons c LEFT JOIN comparison_reviews r ON r.comparison_id=c.id WHERE c.status IN ('changed','dimensions_changed','missing_baseline','error') AND COALESCE(r.status,'unreviewed')='unreviewed'")},
                   {"missingBaselines", scalar("SELECT COUNT(*) FROM comparisons c LEFT JOIN comparison_reviews r ON r.comparison_id=c.id WHERE c.status='missing_baseline' AND COALESCE(r.status,'unreviewed')='unreviewed'")}};
-  QSqlQuery next(m_db);
-  if (next.exec("SELECT id,name,next_run FROM schedules WHERE enabled=1 AND next_run<>'' ORDER BY next_run LIMIT 1") && next.next()) {
-    out.insert("nextSchedule", QJsonObject{{"id", next.value(0).toString()}, {"name", next.value(1).toString()},
-                                           {"nextRun", next.value(2).toString()}});
+  auto next = m_db.prepare(
+      "SELECT id,name,next_run FROM schedules WHERE enabled=1 AND next_run<>'' ORDER BY next_run LIMIT 1");
+  if (next.step() == Step::Row) {
+    out["nextSchedule"] = JsonObj{{"id", next.columnText(0)}, {"name", next.columnText(1)},
+                                  {"nextRun", next.columnText(2)}};
   }
-  QJsonArray recentJobs = jobs(5);
-  out.insert("recentJobs", recentJobs);
-  QJsonArray recentReviews;
+  out["recentJobs"] = jobs(5);
+  JsonArr recentReviews;
   for (const auto &value : comparisons()) {
-    const QJsonObject comparisonValue = value.toObject();
-    if (comparisonValue.value("status").toString() != "matched" &&
-        comparisonValue.value("review").toObject().value("status").toString("unreviewed") == "unreviewed") {
-      recentReviews.append(comparisonValue);
+    const auto comparisonValue = jsonValObj(value);
+    if (jsonStr(comparisonValue, "status") != "matched" &&
+        jsonStr(jsonObj(comparisonValue, "review"), "status", "unreviewed") == "unreviewed") {
+      recentReviews.push_back(value);
       if (recentReviews.size() == 5) break;
     }
   }
-  out.insert("recentReviews", recentReviews);
-  out.insert("targetSets", targetSets());
+  out["recentReviews"] = std::move(recentReviews);
+  out["targetSets"] = targetSets();
   return out;
 }
 
-QJsonObject ProjectStore::parseObject(const QVariant &value) {
-  return QJsonDocument::fromJson(value.toByteArray()).object();
+JsonObj ProjectStore::parseObject(const std::string &text) {
+  return jsonParseObj(text).value_or(JsonObj{});
 }
 
 } // namespace CyberSnapper

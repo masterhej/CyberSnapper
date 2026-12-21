@@ -55,13 +55,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          cache: true
-      - name: Linux build tools
+      - name: Linux build tools and native libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgl1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libsqlite3-dev libcurl4-openssl-dev pkg-config
+      - name: Windows native libraries (SQLite3 + libcurl)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: vcpkg install sqlite3:x64-windows curl:x64-windows
       - name: Worker checks
         shell: bash
         run: |
@@ -85,13 +85,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cmake -S . -B build/native -G "Visual Studio 17 2022" -A x64 -DCYBERSNAPPER_BUILD_TESTS=ON
+          cmake -S . -B build/native -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DCYBERSNAPPER_BUILD_TESTS=ON
           cmake --build build/native --config Release --parallel
           ctest --test-dir build/native -C Release --output-on-failure
       - name: Documentation screenshot smoke test
         if: runner.os == 'Linux'
-        env:
-          QT_QPA_PLATFORM: offscreen
         run: |
           npm run screenshots:docs -- --output build/test-runtime/docs-output-a
           npm run screenshots:docs -- --output build/test-runtime/docs-output-b
