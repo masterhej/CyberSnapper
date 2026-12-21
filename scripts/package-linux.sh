@@ -125,7 +125,7 @@ APPIMAGE_EXTRACT_AND_RUN=1 \
   XDG_CONFIG_HOME="$appimage_smoke/config" \
   XDG_DATA_HOME="$appimage_smoke/data" \
   XDG_CACHE_HOME="$appimage_smoke/cache" \
-  CYBERSNAPPER_AGENT_SERVER="$appimage_smoke/agent.sock" \
+  CYBERSNAPPER_AGENT_SERVER="$appimage_smoke/runtime/agent.sock" \
   CYBERSNAPPER_DEFAULT_PROJECT="$appimage_smoke/project" \
   CYBERSNAPPER_UI_SCREENSHOT="$appimage_smoke/gui.png" \
   timeout 60 "$appimage"

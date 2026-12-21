@@ -333,7 +333,7 @@ def launch(appimage, state, evidence, appdir):
                    'XDG_DATA_HOME': str(state / 'data'), 'XDG_CACHE_HOME': str(state / 'cache'),
                    'XDG_RUNTIME_DIR': str(state / 'runtime'),
                    'CYBERSNAPPER_DEFAULT_PROJECT': str(state / 'project'),
-                   'CYBERSNAPPER_AGENT_SERVER': str(state / 'agent.sock')}
+                   'CYBERSNAPPER_AGENT_SERVER': str(state / 'runtime/agent.sock')}
     (state / 'runtime').mkdir(mode=0o700)
     settings = state / 'config/CyberBrand/CyberSnapper/ui.json'
     settings.parent.mkdir(parents=True)
@@ -364,7 +364,7 @@ def launch(appimage, state, evidence, appdir):
                     gui = OwnedProcess(window['pid'])
                 try:
                     if rpc is None:
-                        rpc = AgentRpc(state / 'agent.sock', agents)
+                        rpc = AgentRpc(state / 'runtime/agent.sock', agents)
                     # This also waits for initial bundled-browser copying and
                     # GUI-requested verification, without ever autostarting.
                     browsers = rpc.call('browser.status', timeout=30)
