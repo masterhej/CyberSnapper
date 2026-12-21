@@ -348,6 +348,46 @@ GUI_TEST(primaryNavigationAndWorkspaces) {
   }
 }
 
+GUI_TEST(moreMenuShortcutHints) {
+  AppFixture fixture;
+  auto &app = fixture.app;
+  auto *more = FIND_SEMANTIC(ui::Button, app.root(), "moreButton");
+  more->activate(fixture.context);
+  auto *menu = FIND_SEMANTIC(ui::PopupMenu, app.root(), "moreMenu");
+  CHECK_EQ(app.overlayStack().top(), menu);
+  auto *help = FIND_SEMANTIC(ui::Button, *menu, "moreMenu/help");
+  auto *newProject = FIND_SEMANTIC(ui::Button, *menu, "moreMenu/newProject");
+  CHECK_EQ(help->semanticDescription(), std::string("F1"));
+  CHECK_EQ(newProject->semanticDescription(), std::string("Ctrl+N"));
+  CHECK_TRUE(app.overlayStack().close(fixture.context));
+}
+
+GUI_TEST(textInputDialogFocusAndEscape) {
+  bool accepted = false;
+  AppFixture fixture;
+  auto &app = fixture.app;
+  gfx::DrawList frame;
+  renderFrame(fixture.context, app.root(), frame, 1024, 600);
+  auto *previous = FIND_SEMANTIC(ui::Button, app.root(), "moreButton");
+  fixture.context.focus(previous);
+
+  window::KeyEvent escape;
+  escape.key = window::Key::Escape;
+  escape.pressed = true;
+  for (bool multiline : {false, true}) {
+    auto dialog = createTextInputDialog("Edit", "Name", "", multiline,
+        [&accepted](const std::string &) { accepted = true; });
+    auto *input = FIND_SEMANTIC(ui::LineEdit, *dialog, "textInputDialog/input");
+    CHECK_TRUE(dialog->initialFocus.invoke([&](ui::Widget &target) { CHECK_EQ(&target, input); }));
+    app.overlayStack().push(std::move(dialog), fixture.context);
+    CHECK_EQ(fixture.context.focused(), input);
+    CHECK_TRUE(fixture.context.dispatch(app.root(), escape));
+    CHECK_FALSE(accepted);
+    CHECK_FALSE(app.overlayStack().top());
+    CHECK_EQ(fixture.context.focused(), previous);
+  }
+}
+
 GUI_TEST(captureThemeAndProgress) {
   AppFixture fixture;
   AppWindow &app = fixture.app;

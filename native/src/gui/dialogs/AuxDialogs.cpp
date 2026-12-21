@@ -184,6 +184,7 @@ std::unique_ptr<ModalDialog> createTextInputDialog(std::string title, std::strin
                               : dialog->body.emplace<LineEdit>(std::move(initial));
   field.accessibleName = std::move(prompt);
   field.semanticId = "textInputDialog/input";
+  dialog->initialFocus = nuski::WeakRef<Widget>(field);
   if (multiline) field.preferred.height = 180;
   else field.keep(field.enterPressed.connect(nuski::WeakRef(*dialog), &ModalDialog::accept));
   field.keep(field.escapePressed.connect(nuski::WeakRef(*dialog), &ModalDialog::reject));
