@@ -1,278 +1,657 @@
-#include "gui/MainWindow.h"
+#include "gui/AppWindow.h"
+#include "gui/Theme.h"
+#include "gui/widgets/ImageCanvas.h"
+#include "gui/widgets/OverlayCanvas.h"
 
-#include <QAction>
-#include <QComboBox>
-#include <QCheckBox>
-#include <QScrollArea>
-#include <QLabel>
-#include <QPushButton>
-#include <QProgressBar>
-#include <QPlainTextEdit>
-#include <QSplitter>
-#include <QStandardPaths>
-#include <QTabWidget>
-#include <QTableWidget>
-#include <QTest>
-#include <QToolBar>
+#include "core/Models.h"
+#include "core/PlatformUtil.h"
+
+#include <nuski/agent/agent_bridge.h>
+#include <nuski/agent/audits.h>
+#include <nuski/core/event_loop.h>
+#include <nuski/core/fs.h>
+#include <nuski/gfx/software_backend.h>
+#include <nuski/ui/controls.h>
+#include <nuski/ui/desktop_controls.h>
+#include <nuski/ui/layout.h>
+#include <nuski/ui/text_controls.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace CyberSnapper;
+using namespace CyberSnapper::Gui;
 
-class TestGui final : public QObject {
-  Q_OBJECT
-private slots:
-  void initTestCase() { QStandardPaths::setTestModeEnabled(true); }
-  void primaryNavigationAndWorkspaces();
-  void captureThemeAndProgress();
-  void compactCaptureLayout();
-  void contentBlockingDialog();
+namespace gfx = nuski::gfx;
+namespace ui = nuski::ui;
+namespace window = nuski::window;
+
+namespace {
+
+class TestFailure final : public std::runtime_error {
+public:
+  TestFailure(const char *file, int line, const std::string &message)
+      : std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + message) {}
 };
 
-void TestGui::compactCaptureLayout() {
-  MainWindow window;
-  window.resize(1024, 600);
-  window.show();
-  auto *page = window.findChild<QWidget *>(QStringLiteral("capturePage"));
-  auto *scroll = window.findChild<QScrollArea *>(QStringLiteral("captureSettingsScroll"));
-  auto *details = window.findChild<QWidget *>(QStringLiteral("captureComparisonDetails"));
-  QVERIFY(page);
-  window.findChild<QTabWidget *>(QStringLiteral("mainTabs"))->setCurrentWidget(page);
-  auto *start = page->findChild<QPushButton *>(QStringLiteral("primaryAction"));
-  auto *folder = window.findChild<QPushButton *>(QStringLiteral("openCaptureOutput"));
-  auto *progress = window.findChild<QProgressBar *>(QStringLiteral("captureProgress"));
-  QVERIFY(page && scroll && details && start && folder && progress);
-  QVERIFY(details->isHidden());
-  QCheckBox *comparison = nullptr;
-  for (auto *box : page->findChildren<QCheckBox *>()) {
-    if (box->text() == QStringLiteral("Compare future captures with a saved baseline")) comparison = box;
-  }
-  QVERIFY(comparison);
-  comparison->setChecked(true);
-  QVERIFY(!details->isHidden());
-  QCoreApplication::processEvents();
-  QCOMPARE(window.height(), 600);
-  for (auto *control : {static_cast<QWidget *>(start), static_cast<QWidget *>(folder), static_cast<QWidget *>(progress)}) {
-    QVERIFY(control->isVisible());
-    QVERIFY(page->rect().contains(QRect(control->mapTo(page, QPoint()), control->size())));
-    QVERIFY(!scroll->isAncestorOf(control));
-  }
-  comparison->setChecked(false);
-  QVERIFY(details->isHidden());
+template<class T>
+std::string printable(const T &value) {
+  std::ostringstream out;
+  out << value;
+  return out.str();
 }
 
-void TestGui::captureThemeAndProgress() {
-  MainWindow window;
-  auto *theme = window.findChild<QComboBox *>(QStringLiteral("captureColorScheme"));
-  auto *folder = window.findChild<QPushButton *>(QStringLiteral("openCaptureOutput"));
-  auto *progress = window.findChild<QProgressBar *>(QStringLiteral("captureProgress"));
-  auto *status = window.findChild<QLabel *>(QStringLiteral("captureStatus"));
-  QVERIFY(theme && folder && progress && status);
-  QCOMPARE(theme->currentData().toString(), QStringLiteral("light"));
-  QCOMPARE(theme->count(), 3);
-  theme->setCurrentIndex(theme->findData(QStringLiteral("both")));
-  QCOMPARE(theme->currentData().toString(), QStringLiteral("both"));
-  auto *rpc = window.findChild<RpcClient *>();
-  QVERIFY(rpc);
-  const auto send = [rpc](QJsonObject event) {
-    event.insert("jobId", QStringLiteral("test-job"));
-    emit rpc->eventReceived(QStringLiteral("job.event"), event);
+template<>
+std::string printable<std::string>(const std::string &value) {
+  return "'" + value + "'";
+}
+
+template<>
+std::string printable<bool>(const bool &value) {
+  return value ? "true" : "false";
+}
+
+[[noreturn]] void failCheck(const char *file, int line, const std::string &message) {
+  throw TestFailure(file, line, message);
+}
+
+void checkTrue(bool value, const char *expression, const char *file, int line) {
+  if (!value) failCheck(file, line, std::string("check failed: ") + expression);
+}
+
+template<class A, class E>
+void checkEqual(const A &actual, const E &expected, const char *actualExpression,
+                const char *expectedExpression, const char *file, int line) {
+  if (actual == expected) return;
+  failCheck(file, line, std::string("expected ") + actualExpression + " == " + expectedExpression +
+                          ", actual " + printable(actual) + " vs expected " + printable(expected));
+}
+
+void checkContains(std::string_view text, std::string_view needle, const char *file, int line) {
+  if (text.find(needle) != std::string_view::npos) return;
+  failCheck(file, line, "expected '" + std::string(text) + "' to contain '" + std::string(needle) + "'");
+}
+
+using TestFunction = void (*)();
+
+struct TestCase {
+  const char *name;
+  TestFunction function;
+};
+
+std::vector<TestCase> &testRegistry() {
+  static std::vector<TestCase> tests;
+  return tests;
+}
+
+struct Registrar {
+  Registrar(const char *name, TestFunction function) { testRegistry().push_back({name, function}); }
+};
+
+class TemporaryDirectory final {
+public:
+  TemporaryDirectory() {
+    const std::filesystem::path base = std::filesystem::temp_directory_path();
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      const std::filesystem::path candidate =
+          base / ("cybersnapper-gui-tests-" + nuski::core::uuidV4());
+      std::error_code error;
+      if (!std::filesystem::create_directories(candidate, error)) continue;
+      m_path = candidate;
+      std::filesystem::permissions(candidate, std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::replace, error);
+      return;
+    }
+    throw std::runtime_error("Could not create a temporary test directory");
+  }
+
+  TemporaryDirectory(const TemporaryDirectory &) = delete;
+  TemporaryDirectory &operator=(const TemporaryDirectory &) = delete;
+
+  ~TemporaryDirectory() {
+    if (!m_path.empty()) {
+      std::error_code error;
+      std::filesystem::remove_all(m_path, error);
+    }
+  }
+
+  const std::filesystem::path &path() const { return m_path; }
+
+private:
+  std::filesystem::path m_path;
+};
+
+class ScopedEnvironment final {
+public:
+  ScopedEnvironment(std::string name, const std::string &value) : m_name(std::move(name)) {
+    if (Platform::hasEnv(m_name)) m_previous = Platform::getEnv(m_name);
+    Platform::setEnv(m_name, value);
+  }
+
+  ScopedEnvironment(const ScopedEnvironment &) = delete;
+  ScopedEnvironment &operator=(const ScopedEnvironment &) = delete;
+
+  ScopedEnvironment(ScopedEnvironment &&other) noexcept
+      : m_name(std::move(other.m_name)), m_previous(std::move(other.m_previous)),
+        m_active(std::exchange(other.m_active, false)) {}
+
+  ~ScopedEnvironment() {
+    if (!m_active) return;
+    if (m_previous) Platform::setEnv(m_name, *m_previous);
+    else Platform::unsetEnv(m_name);
+  }
+
+private:
+  std::string m_name;
+  std::optional<std::string> m_previous;
+  bool m_active = true;
+};
+
+class IsolatedEnvironment final {
+public:
+  explicit IsolatedEnvironment(const std::filesystem::path &root) {
+    const auto set = [&](const std::string &name, const std::filesystem::path &path) {
+      std::filesystem::create_directories(path);
+      m_values.emplace_back(name, Platform::toGenericUtf8(path));
+    };
+#ifdef _WIN32
+    set("LOCALAPPDATA", root / "windows-local");
+    set("APPDATA", root / "windows-roaming");
+    set("USERPROFILE", root / "home");
+#else
+    set("HOME", root / "home");
+    set("XDG_CONFIG_HOME", root / "config");
+    set("XDG_CACHE_HOME", root / "cache");
+    set("XDG_DATA_HOME", root / "data");
+    const std::filesystem::path runtime = root / "runtime";
+    set("XDG_RUNTIME_DIR", runtime);
+    std::error_code error;
+    std::filesystem::permissions(runtime, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, error);
+#endif
+  }
+
+private:
+  std::vector<ScopedEnvironment> m_values;
+};
+
+const gfx::FontFace &testFont() {
+  static const std::optional<gfx::FontFace> face = loadUiFont();
+  if (!face) throw std::runtime_error("Could not load a system font for GUI tests");
+  return *face;
+}
+
+struct UiFixture {
+  nuski::EventLoop loop;
+  ui::UiContext context;
+
+  UiFixture() : context(testFont(), makeCyberSnapperTheme(true), &loop) {}
+};
+
+struct AppFixture {
+  nuski::EventLoop loop;
+  ui::UiContext context;
+  AppWindow app;
+
+  AppFixture() : context(testFont(), makeCyberSnapperTheme(true), &loop), app(loop, context, true) {}
+};
+
+void renderFrame(ui::UiContext &context, ui::Widget &root, gfx::DrawList &frame,
+                 unsigned width, unsigned height) {
+  context.RenderFrame(root, frame, static_cast<float>(width), static_cast<float>(height), 1.f);
+}
+
+void renderSoftware(ui::UiContext &context, const gfx::DrawList &frame, gfx::SoftwareBackend &backend,
+                    unsigned width, unsigned height) {
+  checkTrue(backend.resize(width, height, gfx::FramebufferFormat::RGBA8),
+            "backend.resize(width, height, RGBA8)", __FILE__, __LINE__);
+  backend.render(frame, context.glyphs.atlas, context.sprites.atlas,
+                 ui::UiContext::rgba(context.theme.window));
+}
+
+template<class T>
+T *findSemantic(ui::Widget &root, std::string_view id, const char *file, int line) {
+  ui::Widget *widget = root.find(id);
+  if (!widget) failCheck(file, line, "missing widget semanticId '" + std::string(id) + "'");
+  T *typed = dynamic_cast<T *>(widget);
+  if (!typed) failCheck(file, line, "widget semanticId '" + std::string(id) + "' has an unexpected type");
+  return typed;
+}
+
+template<class Fn>
+void walkWidgets(ui::Widget &widget, const Fn &fn) {
+  fn(widget);
+  for (const auto &child : widget.children()) walkWidgets(*child, fn);
+}
+
+bool hasButtonNamed(ui::Widget &root, std::string_view name) {
+  bool found = false;
+  walkWidgets(root, [&](ui::Widget &widget) {
+    if (auto *button = dynamic_cast<ui::Button *>(&widget))
+      if (button->accessibleName == name) found = true;
+  });
+  return found;
+}
+
+bool rectInside(const gfx::RectF &inner, const gfx::RectF &outer) {
+  constexpr float epsilon = 0.02f;
+  return inner.x >= outer.x - epsilon && inner.y >= outer.y - epsilon &&
+         inner.right() <= outer.right() + epsilon && inner.bottom() <= outer.bottom() + epsilon;
+}
+
+bool richPixels(std::span<const std::uint8_t> pixels) {
+  if (pixels.size() < 8) return false;
+  bool any = false;
+  bool different = false;
+  for (std::size_t i = 0; i + 3 < pixels.size(); i += 4) {
+    any = any || pixels[i] != 0 || pixels[i + 1] != 0 || pixels[i + 2] != 0 || pixels[i + 3] != 0;
+    different = different || pixels[i] != pixels[0] || pixels[i + 1] != pixels[1] ||
+                pixels[i + 2] != pixels[2] || pixels[i + 3] != pixels[3];
+  }
+  return any && different;
+}
+
+std::shared_ptr<gfx::Image> makeLargeTestImage(unsigned width, unsigned height, int phase) {
+  auto image = std::make_shared<gfx::Image>();
+  image->width = width;
+  image->height = height;
+  image->pixels.resize(static_cast<std::size_t>(width) * height * 4);
+  for (unsigned y = 0; y < height; ++y) {
+    for (unsigned x = 0; x < width; ++x) {
+      const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4;
+      const unsigned stripe = ((x / 48) + (y / 36) + static_cast<unsigned>(phase)) % 3;
+      image->pixels[offset] = static_cast<std::uint8_t>((x * 255 / width + phase * 47 + stripe * 31) % 256);
+      image->pixels[offset + 1] = static_cast<std::uint8_t>((y * 255 / height + phase * 73 + stripe * 43) % 256);
+      image->pixels[offset + 2] = static_cast<std::uint8_t>(((x + y) / 11 + phase * 19 + stripe * 67) % 256);
+      image->pixels[offset + 3] = 255;
+    }
+  }
+  return image;
+}
+
+CapturePlanResult validateCaptureUrls(const AppState &state, const std::string &urlsText) {
+  return state.computeCapturePlan(toJson(defaultProfile()), false, {}, urlsText);
+}
+
+bool hasLocalhostError(const CapturePlanResult &plan) {
+  return std::ranges::any_of(plan.errors, [](const std::string &error) {
+    return error.find("localhost access") != std::string::npos;
+  });
+}
+
+} // namespace
+
+#define CHECK_TRUE(expression) checkTrue(static_cast<bool>(expression), #expression, __FILE__, __LINE__)
+#define CHECK_FALSE(expression) checkTrue(!(expression), "!(" #expression ")", __FILE__, __LINE__)
+#define CHECK_EQ(actual, expected) checkEqual((actual), (expected), #actual, #expected, __FILE__, __LINE__)
+#define CHECK_CONTAINS(text, needle) checkContains((text), (needle), __FILE__, __LINE__)
+#define FIND_SEMANTIC(type, root, id) findSemantic<type>((root), (id), __FILE__, __LINE__)
+
+#define GUI_TEST(testName) \
+  void testName(); \
+  namespace { \
+  const Registrar registrar_##testName(#testName, &testName); \
+  } \
+  void testName()
+
+GUI_TEST(primaryNavigationAndWorkspaces) {
+  AppFixture fixture;
+  AppWindow &app = fixture.app;
+
+  auto *tabs = FIND_SEMANTIC(ui::StackBox, app.root(), "mainTabs");
+  CHECK_EQ(tabs->children().size(), static_cast<std::size_t>(8));
+  const char *names[] = {"Dashboard", "Capture", "Review", "History", "Targets", "Schedules", "Settings", "Help"};
+  for (std::size_t i = 0; i < tabs->children().size(); ++i)
+    CHECK_EQ(tabs->children()[i]->accessibleName, std::string(names[i]));
+  CHECK_EQ(tabs->active, static_cast<std::size_t>(AppWindow::kTabCapture));
+
+  auto *navigation = FIND_SEMANTIC(ui::FlexBox, app.root(), "mainNavigation");
+  CHECK_TRUE(hasButtonNamed(*navigation, "Capture"));
+  CHECK_TRUE(hasButtonNamed(*navigation, "Review"));
+  CHECK_TRUE(hasButtonNamed(*navigation, "Targets"));
+
+  auto *compare = FIND_SEMANTIC(ui::Splitter, app.root(), "compareSplit");
+  CHECK_EQ(compare->children().size(), static_cast<std::size_t>(2));
+  CHECK_TRUE(compare->minFirst && *compare->minFirst < 430.f);
+  CHECK_EQ(AppWindow::kMinWidth, 760u);
+
+  CHECK_TRUE(hasButtonNamed(app.root(), "Start Capture"));
+  CHECK_TRUE(hasButtonNamed(app.root(), "Manage\xE2\x80\xA6"));
+  CHECK_TRUE(hasButtonNamed(app.root(), "New Target Set"));
+  CHECK_TRUE(hasButtonNamed(app.root(), "Accept & Update Baseline"));
+
+  auto *scene = FIND_SEMANTIC(SelectBox, app.root(), "presentationScene");
+  CHECK_EQ(scene->currentData(), std::string("off"));
+  CHECK_TRUE(scene->findData("aurora").has_value());
+
+  for (const char *engine : {"chromium", "firefox", "webkit"}) {
+    CHECK_TRUE(app.root().find("browserStatus_" + std::string(engine)));
+    CHECK_TRUE(app.root().find("browserInstall_" + std::string(engine)));
+    CHECK_TRUE(app.root().find("browserVerify_" + std::string(engine)));
+    CHECK_TRUE(app.root().find("browserCancel_" + std::string(engine)));
+    CHECK_TRUE(app.root().find("browserProgress_" + std::string(engine)));
+    CHECK_TRUE(app.root().find("browserLog_" + std::string(engine)));
+  }
+}
+
+GUI_TEST(captureThemeAndProgress) {
+  AppFixture fixture;
+  AppWindow &app = fixture.app;
+
+  auto *theme = FIND_SEMANTIC(SelectBox, app.root(), "captureColorScheme");
+  auto *progress = FIND_SEMANTIC(ui::ProgressBar, app.root(), "captureProgress");
+  auto *status = FIND_SEMANTIC(ui::Label, app.root(), "captureStatus");
+  CHECK_EQ(theme->count(), static_cast<std::size_t>(3));
+  CHECK_EQ(theme->currentData(), std::string("light"));
+  CHECK_TRUE(theme->selectData("both"));
+  CHECK_EQ(theme->currentData(), std::string("both"));
+
+  const auto send = [&app](JsonObj event) {
+    if (!jsonHas(event, "jobId")) event["jobId"] = "test-job";
+    app.agent().injectEvent("job.event", event);
   };
+
   send({{"type", "job_started"}, {"status", "running"}, {"totalArtifacts", 4}, {"sequence", 1}});
-  send({{"type", "target_progress"}, {"position", 1}, {"totalTargets", 2}, {"url", "https://example.com/sample"},
-        {"viewportName", "Desktop"}, {"engine", "chromium"}, {"colorScheme", "light"},
-        {"stage", "Loading page"}, {"elapsedSeconds", 2}, {"sequence", 2}});
-  send({{"type", "target_progress"}, {"position", 2}, {"totalTargets", 2}, {"url", "https://example.com/sample"},
-        {"viewportName", "Desktop"}, {"engine", "chromium"}, {"colorScheme", "dark"},
-        {"stage", "Taking screenshot"}, {"elapsedSeconds", 0}, {"sequence", 3}});
-  QVERIFY(status->text().contains(QStringLiteral("1/2")));
-  QVERIFY(status->toolTip().contains(QStringLiteral("2/2")));
-  QVERIFY(status->text().contains(QStringLiteral("Loading page (2 s)")));
-  QVERIFY(status->toolTip().contains(QStringLiteral("dark")));
+  send({{"type", "target_progress"}, {"position", 1}, {"totalTargets", 2},
+        {"url", "https://example.com/sample"}, {"viewportName", "Desktop"}, {"engine", "chromium"},
+        {"colorScheme", "light"}, {"stage", "Loading page"}, {"elapsedSeconds", 2}, {"sequence", 2}});
+  send({{"type", "target_progress"}, {"position", 2}, {"totalTargets", 2},
+        {"url", "https://example.com/sample"}, {"viewportName", "Desktop"}, {"engine", "chromium"},
+        {"colorScheme", "dark"}, {"stage", "Taking screenshot"}, {"elapsedSeconds", 0}, {"sequence", 3}});
+  CHECK_CONTAINS(status->accessibleName, "1/2");
+  CHECK_CONTAINS(status->accessibleName, "Loading page (2 s)");
+  CHECK_CONTAINS(status->tooltip, "2/2");
+  CHECK_CONTAINS(status->tooltip, "dark");
+
   send({{"type", "job_progress"}, {"completed", 2}, {"failed", 1}, {"totalArtifacts", 4}, {"sequence", 4}});
-  QCOMPARE(progress->maximum(), 4);
-  QCOMPARE(progress->value(), 3);
+  CHECK_EQ(progress->progress(), 0.75f);
+
   send({{"type", "job_progress"}, {"completed", 0}, {"sequence", 2}});
-  QCOMPARE(progress->value(), 3); // Replayed older events cannot regress the UI.
-  send({{"type", "job_partial"}, {"status", "partial"}, {"completed", 3}, {"failed", 1}, {"sequence", 5}});
-  QCOMPARE(progress->value(), 4);
-  QVERIFY(status->text().contains(QStringLiteral("partial")));
-  QVERIFY(!status->text().contains(QStringLiteral("Loading page")));
-  send({{"type", "job_cancelled"}, {"message", "Cancelled before start"}, {"sequence", 6}});
-  QVERIFY(status->text().contains(QStringLiteral("cancelled")));
-  QVERIFY(status->text().contains(QStringLiteral("Cancelled before start")));
-  send({{"type", "job_started"}, {"totalArtifacts", 4}, {"completed", 0}, {"failed", 0}, {"sequence", 7}});
-  send({{"type", "job_progress"}, {"totalArtifacts", 2}, {"completed", 2}, {"failed", 0}, {"omittedArtifacts", 2}, {"sequence", 8}});
-  QCOMPARE(progress->maximum(), 2);
-  QCOMPARE(progress->value(), 2);
+  CHECK_EQ(progress->progress(), 0.75f);
+
+  const std::string beforeLogStatus = status->accessibleName;
+  send({{"type", "worker_log"}, {"status", "info"}, {"message", "noise"}, {"sequence", 5}});
+  CHECK_EQ(progress->progress(), 0.75f);
+  CHECK_EQ(status->accessibleName, beforeLogStatus);
+
+  send({{"type", "job_partial"}, {"status", "partial"}, {"completed", 3}, {"failed", 1}, {"sequence", 6}});
+  CHECK_EQ(progress->progress(), 1.0f);
+  CHECK_CONTAINS(status->accessibleName, "partial");
+  CHECK_TRUE(status->accessibleName.find("Loading page") == std::string::npos);
+
+  send({{"type", "job_cancelled"}, {"message", "Cancelled before start"}, {"sequence", 7}});
+  CHECK_CONTAINS(status->accessibleName, "cancelled");
+  CHECK_CONTAINS(status->accessibleName, "Cancelled before start");
+
+  send({{"type", "job_started"}, {"totalArtifacts", 4}, {"sequence", 8}});
+  send({{"type", "job_progress"}, {"totalArtifacts", 2}, {"completed", 2}, {"failed", 0},
+        {"omittedArtifacts", 2}, {"sequence", 9}});
+  CHECK_EQ(progress->progress(), 1.0f);
   send({{"type", "job_succeeded"}, {"completed", 2}, {"failed", 0},
-        {"message", "Capture complete; 2 identical dark output files omitted."}, {"sequence", 9}});
-  QVERIFY(status->text().contains(QStringLiteral("2 identical dark output files omitted")));
+        {"message", "Capture complete; 2 identical dark output files omitted."}, {"sequence", 10}});
+  CHECK_EQ(progress->progress(), 1.0f);
+  CHECK_CONTAINS(status->accessibleName, "2 identical dark output files omitted");
 }
 
-void TestGui::primaryNavigationAndWorkspaces() {
-  MainWindow window;
-  auto *tabs = window.findChild<QTabWidget *>("mainTabs");
-  QVERIFY(tabs);
-  QCOMPARE(tabs->count(), 8);
-  QCOMPARE(tabs->tabText(0), QString("Dashboard"));
-  QCOMPARE(tabs->tabText(2), QString("Review"));
-  QCOMPARE(tabs->tabText(4), QString("Targets"));
-  QCOMPARE(tabs->tabText(7), QString("Help"));
-  QCOMPARE(tabs->currentIndex(), 1);
+GUI_TEST(compactCaptureLayout) {
+  AppFixture fixture;
+  AppWindow &app = fixture.app;
+  app.setCurrentTab(AppWindow::kTabCapture);
 
-  auto *toolbar = window.findChild<QToolBar *>("mainNavigation");
-  QVERIFY(toolbar);
-  QStringList actions;
-  for (QAction *action : toolbar->actions()) actions.append(action->text());
-  QVERIFY(actions.contains("Capture"));
-  QVERIFY(actions.contains("Review"));
-  QVERIFY(actions.contains("Targets"));
+  auto *page = FIND_SEMANTIC(ui::Widget, app.root(), "capturePage");
+  auto *scroll = FIND_SEMANTIC(ui::Widget, app.root(), "captureSettingsScroll");
+  auto *details = FIND_SEMANTIC(ui::FlexBox, app.root(), "captureComparisonDetails");
+  auto *comparison = FIND_SEMANTIC(ui::CheckBox, app.root(), "captureComparisonToggle");
+  auto *start = FIND_SEMANTIC(ui::Button, app.root(), "primaryAction");
+  auto *folder = FIND_SEMANTIC(ui::Button, app.root(), "openCaptureOutput");
+  auto *progress = FIND_SEMANTIC(ui::ProgressBar, app.root(), "captureProgress");
 
-  auto *compare = window.findChild<QSplitter *>("compareSplit");
-  QVERIFY(compare);
-  QCOMPARE(compare->count(), 2);
-  QVERIFY(compare->widget(0)->minimumWidth() < 430);
-  QCOMPARE(window.minimumWidth(), 760);
+  gfx::DrawList frame;
+  renderFrame(fixture.context, app.root(), frame, 1024, 600);
+  CHECK_FALSE(details->visible);
 
-  bool startFound = false;
-  bool managerFound = false;
-  bool targetSetFound = false;
-  bool acceptFound = false;
-  for (QPushButton *button : window.findChildren<QPushButton *>()) {
-    startFound = startFound || button->text() == "Start Capture";
-    managerFound = managerFound || button->text() == "Manage…";
-    targetSetFound = targetSetFound || button->text() == "New Target Set";
-    acceptFound = acceptFound || button->text() == "Accept & Update Baseline";
+  comparison->setChecked(true);
+  CHECK_TRUE(details->visible);
+  renderFrame(fixture.context, app.root(), frame, 1024, 600);
+
+  for (ui::Widget *control : {static_cast<ui::Widget *>(start), static_cast<ui::Widget *>(folder),
+                              static_cast<ui::Widget *>(progress)}) {
+    CHECK_TRUE(control->visible);
+    CHECK_TRUE(control->bounds.width > 0.f);
+    CHECK_TRUE(control->bounds.height > 0.f);
+    CHECK_TRUE(rectInside(control->bounds, page->bounds));
+    CHECK_FALSE(control->within(*scroll));
   }
-  QVERIFY(startFound);
-  QVERIFY(managerFound);
-  QVERIFY(targetSetFound);
-  QVERIFY(acceptFound);
 
-  auto *presentation = window.findChild<QComboBox *>("presentationScene");
-  QVERIFY(presentation);
-  QCOMPARE(presentation->currentData().toString(), QString("off"));
-  QVERIFY(presentation->findData("aurora") >= 0);
-
-  for (const QString &engine : {QStringLiteral("chromium"), QStringLiteral("firefox"),
-                                QStringLiteral("webkit")}) {
-    QVERIFY(window.findChild<QLabel *>("browserStatus_" + engine));
-    QVERIFY(window.findChild<QPushButton *>("browserInstall_" + engine));
-    QVERIFY(window.findChild<QPushButton *>("browserVerify_" + engine));
-    QVERIFY(window.findChild<QPushButton *>("browserCancel_" + engine));
-    QVERIFY(window.findChild<QProgressBar *>("browserProgress_" + engine));
-    QVERIFY(window.findChild<QPlainTextEdit *>("browserLog_" + engine));
-  }
+  comparison->setChecked(false);
+  CHECK_FALSE(details->visible);
 }
 
-#include "gui/ContentBlockingDialog.h"
+GUI_TEST(contentBlockingDialog) {
+  const JsonObj settings{
+      {"enabled", true},
+      {"consentStrategy", "rejectThenDismiss"},
+      {"subscriptionIds", JsonArr{"easylist-cookie", "ublock-cookie"}},
+      {"customRulesetIds", JsonArr{}},
+      {"disabledDomains", JsonArr{}},
+      {"versionPolicy", "latest"},
+  };
 
-#include <QCheckBox>
-#include <QComboBox>
-#include <QDialogButtonBox>
-#include <QFormLayout>
-#include <QLabel>
-#include <QLineEdit>
-#include <QListWidget>
-#include <QPushButton>
-#include <QTextEdit>
-
-using namespace CyberSnapper;
-
-void TestGui::contentBlockingDialog() {
-  // Default settings for a new project
-  const QJsonObject settings = [] {
-    QJsonObject obj;
-    obj["enabled"] = true;
-    obj["consentStrategy"] = "rejectThenDismiss";
-    obj["subscriptionIds"] = QJsonArray{"easylist-cookie", "ublock-cookie"};
-    obj["customRulesetIds"] = QJsonArray{};
-    obj["disabledDomains"] = QJsonArray{};
-    obj["versionPolicy"] = "latest";
-    return obj;
-  }();
-
-  // Null RPC: simulates no agent connection (editor disabled)
-  ContentBlockingDialog dialog(settings, {}, nullptr);
-
-  // Subscription checkboxes: easylist-cookie and ublock-cookie should be checked
-  const auto &checks = dialog.findChildren<QCheckBox *>();
-  bool easylistFound = false, ublockFound = false;
-  for (QCheckBox *check : checks) {
-    if (check->text().contains("EasyList Cookie")) {
+  ContentBlockingDialog dialog(settings, RpcInvoker{});
+  bool easylistFound = false;
+  bool ublockFound = false;
+  walkWidgets(dialog, [&](ui::Widget &widget) {
+    auto *check = dynamic_cast<ui::CheckBox *>(&widget);
+    if (!check) return;
+    if (check->accessibleName.find("EasyList Cookie") != std::string::npos) {
       easylistFound = true;
-      QVERIFY(check->isChecked());
+      CHECK_TRUE(check->states.checked);
     }
-    if (check->text().contains("uBlock Cookie")) {
+    if (check->accessibleName.find("uBlock Cookie") != std::string::npos) {
       ublockFound = true;
-      QVERIFY(check->isChecked());
+      CHECK_TRUE(check->states.checked);
     }
-  }
-  QVERIFY(easylistFound);
-  QVERIFY(ublockFound);
+  });
+  CHECK_TRUE(easylistFound);
+  CHECK_TRUE(ublockFound);
 
-  // Strategy combo: rejectThenDismiss (index 0)
-  const auto &combos = dialog.findChildren<QComboBox *>();
-  QComboBox *strategy = nullptr;
-  for (QComboBox *combo : combos) {
-    if (combo->count() == 2 && combo->itemData(0).toString() == "rejectThenDismiss") {
-      strategy = combo;
-      break;
-    }
-  }
-  QVERIFY(strategy);
-  QCOMPARE(strategy->currentIndex(), 0);
+  auto *strategy = FIND_SEMANTIC(SelectBox, dialog, "contentBlocking/strategy");
+  CHECK_EQ(strategy->count(), static_cast<std::size_t>(2));
+  CHECK_EQ(strategy->currentData(), std::string("rejectThenDismiss"));
+  CHECK_FALSE(dialog.isEditorEnabled());
 
-  // Editor disabled when no RPC
-  QTest::qWait(50);
-  QWidget *editor = nullptr;
-  for (QWidget *widget : dialog.findChildren<QWidget *>()) {
-    QLineEdit *nameEdit = widget->findChild<QLineEdit *>();
-    QTextEdit *rulesText = widget->findChild<QTextEdit *>();
-    if (nameEdit && rulesText) {
-      editor = widget;
-      break;
-    }
-  }
-  QVERIFY(editor);
-  QVERIFY(!editor->isEnabled());
+  AppFixture fixture;
+  auto *newRuleset = FIND_SEMANTIC(ui::Button, dialog, "contentBlocking/newRuleset");
+  newRuleset->activate(fixture.context);
+  CHECK_FALSE(dialog.isEditorEnabled());
 
-  // Validation: add ruleset with empty name → expect rejection
-  QPushButton *addButton = nullptr;
-  for (QPushButton *button : dialog.findChildren<QPushButton *>()) {
-    if (button->text() == "New ruleset") {
-      addButton = button;
-      break;
-    }
-  }
-  QVERIFY(addButton);
-  QTest::mouseClick(addButton, Qt::LeftButton);
-
-  // Editor should stay disabled (no RPC)
-  QVERIFY(!editor->isEnabled());
-
-  // A selected custom ruleset must survive opening and accepting the dialog.
-  QJsonObject customSettings = settings;
-  customSettings.insert("customRulesetIds", QJsonArray{"ruleset-one"});
-  const ContentBlockingDialog::RpcInvoker rpc = [](
-      const QString &method, const QJsonObject &,
-      std::function<void(const QJsonObject &)> success,
-      std::function<void(const QString &)>) {
+  JsonObj customSettings = settings;
+  customSettings["customRulesetIds"] = JsonArr{"ruleset-one"};
+  const RpcInvoker rpc = [](const std::string &method, const JsonObj &, RpcSuccess success, RpcError) {
     if (method == "contentBlocking.status") {
-      success({{"subscriptions", QJsonArray{}}});
+      success({{"subscriptions", JsonArr{}}});
     } else if (method == "contentRuleset.list") {
-      success({{"contentRulesets", QJsonArray{QJsonObject{{"id", "ruleset-one"},
-          {"name", "Portfolio cleanup"}, {"kind", "custom"},
-          {"rulesText", "example.org##.banner"}, {"actions", QJsonArray{}}}}}});
+      success({{"contentRulesets", JsonArr{JsonObj{{"id", "ruleset-one"},
+                                                   {"name", "Portfolio cleanup"},
+                                                   {"kind", "custom"},
+                                                   {"rulesText", "example.org##.banner"},
+                                                   {"actions", JsonArr{}}}}}});
     }
   };
-  ContentBlockingDialog customDialog(customSettings, rpc, nullptr);
-  auto *rulesets = customDialog.findChild<QListWidget *>("contentRulesetList");
-  QVERIFY(rulesets);
-  QCOMPARE(rulesets->count(), 1);
-  QCOMPARE(rulesets->item(0)->checkState(), Qt::Checked);
-  QCOMPARE(customDialog.settings().value("customRulesetIds").toArray(),
-           QJsonArray{"ruleset-one"});
+  ContentBlockingDialog customDialog(customSettings, rpc);
+  CHECK_TRUE(customDialog.find("contentRulesetList") != nullptr);
+  CHECK_EQ(customDialog.rulesetCount(), static_cast<std::size_t>(1));
+  CHECK_TRUE(customDialog.isRulesetChecked(0));
+  const auto selected = jsonStrList(customDialog.settings(), "customRulesetIds");
+  CHECK_EQ(selected.size(), static_cast<std::size_t>(1));
+  CHECK_TRUE(!selected.empty() && selected.front() == "ruleset-one");
+
+  auto ownedDialog = std::make_unique<ContentBlockingDialog>(customSettings, rpc);
+  ContentBlockingDialog *pushedDialog = ownedDialog.get();
+  bool accepted = false;
+  JsonObj acceptedSettings;
+  auto connection = pushedDialog->settingsAccepted.connect([&](const JsonObj &value) {
+    accepted = true;
+    acceptedSettings = value;
+  });
+  fixture.app.overlayStack().push(std::move(ownedDialog), fixture.context);
+  fixture.context.focus(nullptr);
+
+  window::KeyEvent key;
+  key.key = window::Key::Return;
+  key.pressed = true;
+  CHECK_TRUE(fixture.context.dispatch(fixture.app.root(), key));
+  CHECK_TRUE(accepted);
+  CHECK_EQ(jsonStrList(acceptedSettings, "customRulesetIds").size(), static_cast<std::size_t>(1));
 }
 
-QTEST_MAIN(TestGui)
-#include "TestGui.moc"
+GUI_TEST(agentBridgeAndPassiveAudit) {
+  AppFixture fixture;
+  AppWindow &app = fixture.app;
+  nuski::agent::AgentBridge bridge(app.root(), fixture.context, 1280, 800, false);
+
+  const Json response = bridge.handleRequest(JsonObj{{"jsonrpc", "2.0"},
+                                                     {"id", 7},
+                                                     {"method", "tree.snapshot"},
+                                                     {"params", JsonObj{{"format", "json"}}}});
+  const JsonObj responseObject = jsonValObj(response);
+  CHECK_FALSE(jsonHas(responseObject, "error"));
+  CHECK_EQ(jsonInt64(responseObject, "id"), static_cast<std::int64_t>(7));
+  const JsonObj result = jsonObj(responseObject, "result");
+  CHECK_FALSE(jsonArr(result, "nodes").empty());
+
+  nuski::agent::AuditOptions options;
+  options.checkDuplicateSemanticIds = true;
+  for (int tab = 0; tab <= AppWindow::kTabHelp; ++tab) {
+    app.setCurrentTab(tab);
+    CHECK_EQ(app.currentTab(), tab);
+    gfx::DrawList frame;
+    renderFrame(fixture.context, app.root(), frame, 1280, 800);
+    gfx::SoftwareBackend backend;
+    renderSoftware(fixture.context, frame, backend, 1280, 800);
+    CHECK_TRUE(richPixels(backend.pixels()));
+    const auto snapshot = fixture.context.semanticSnapshot();
+    CHECK_TRUE(snapshot != nullptr);
+    const auto report = nuski::agent::auditPassive(frame, *snapshot, backend.pixels(), backend.width(),
+                                                 backend.height(), &fixture.context, options);
+    for (const auto &violation : report.violations)
+      CHECK_TRUE(violation.audit != "DuplicateSemanticId");
+  }
+
+  app.state().installedBrowsers.insert("chromium");
+  app.state().allowLocalhost = false;
+  CHECK_TRUE(hasLocalhostError(validateCaptureUrls(app.state(), "127.0.0.1")));
+  CHECK_TRUE(hasLocalhostError(validateCaptureUrls(app.state(), "[::1]")));
+  CHECK_TRUE(hasLocalhostError(validateCaptureUrls(app.state(), "[::ffff:127.0.0.1]")));
+  CHECK_TRUE(validateCaptureUrls(app.state(), "https://127.example.com").valid());
+}
+
+GUI_TEST(tiledImageAndOverlayCanvas) {
+  constexpr unsigned width = 2400;
+  constexpr unsigned height = 1600;
+  const auto baseline = makeLargeTestImage(width, height, 0);
+  const auto current = makeLargeTestImage(width, height, 1);
+
+  {
+    UiFixture fixture;
+    ui::FlexBox root(ui::Direction::Column);
+    auto &canvas = root.emplace<ImageCanvas>();
+    canvas.flexGrow = 1;
+    canvas.setImage("large-image", baseline);
+
+    gfx::DrawList frame;
+    renderFrame(fixture.context, root, frame, 640, 400);
+    CHECK_TRUE(canvas.hasImage());
+    CHECK_TRUE(canvas.isFitMode());
+    CHECK_TRUE(canvas.zoom() > 0.f && canvas.zoom() < 1.f);
+
+    gfx::SoftwareBackend backend;
+    renderSoftware(fixture.context, frame, backend, 640, 400);
+    CHECK_TRUE(richPixels(backend.pixels()));
+    CHECK_TRUE(fixture.context.sprites.atlas.pageCount() <= 4);
+
+    canvas.zoomActual();
+    CHECK_FALSE(canvas.isFitMode());
+    CHECK_EQ(canvas.zoom(), 1.0f);
+    renderFrame(fixture.context, root, frame, 640, 400);
+    const float x = canvas.bounds.x + canvas.bounds.width / 2;
+    const float y = canvas.bounds.y + canvas.bounds.height / 2;
+    fixture.context.dispatch(root, ui::PointerButtonEvent{x, y, window::MouseButton::Left, true});
+    fixture.context.dispatch(root, ui::PointerMoveEvent{x + 36.f, y + 18.f, 0});
+    fixture.context.dispatch(root, ui::PointerButtonEvent{x + 36.f, y + 18.f, window::MouseButton::Left, false});
+    CHECK_TRUE(canvas.panX() != 0.f || canvas.panY() != 0.f);
+
+    canvas.zoomIn();
+    CHECK_TRUE(canvas.zoom() > 1.f);
+    canvas.zoomOut();
+    canvas.fit();
+    CHECK_TRUE(canvas.isFitMode());
+    CHECK_EQ(canvas.panX(), 0.0f);
+    CHECK_EQ(canvas.panY(), 0.0f);
+  }
+
+  std::vector<std::uint8_t> opacityPixels;
+  std::vector<std::uint8_t> wipePixels;
+  for (const bool wipe : {false, true}) {
+    UiFixture fixture;
+    ui::FlexBox root(ui::Direction::Column);
+    auto &overlay = root.emplace<OverlayCanvas>();
+    overlay.flexGrow = 1;
+    overlay.setImages("large-baseline", baseline, "large-current", current);
+    overlay.setOpacity(0.55f);
+    overlay.setWipeMode(wipe);
+
+    gfx::DrawList frame;
+    renderFrame(fixture.context, root, frame, 640, 400);
+    CHECK_TRUE(overlay.hasImages());
+    CHECK_EQ(overlay.isWipeMode(), wipe);
+    CHECK_EQ(overlay.opacity(), 0.55f);
+
+    gfx::SoftwareBackend backend;
+    renderSoftware(fixture.context, frame, backend, 640, 400);
+    CHECK_TRUE(richPixels(backend.pixels()));
+    CHECK_TRUE(fixture.context.sprites.atlas.pageCount() <= 4);
+    auto &captured = wipe ? wipePixels : opacityPixels;
+    captured.assign(backend.pixels().begin(), backend.pixels().end());
+  }
+  CHECK_TRUE(!opacityPixels.empty() && opacityPixels != wipePixels);
+}
+
+int main() {
+  int failed = 0;
+  TemporaryDirectory isolatedRoot;
+  IsolatedEnvironment isolatedEnvironment(isolatedRoot.path());
+  std::cout << "cybersnapper-gui-tests: running " << testRegistry().size() << " tests\n";
+  for (const TestCase &test : testRegistry()) {
+    std::cout << "[ RUN      ] " << test.name << '\n';
+    const auto start = std::chrono::steady_clock::now();
+    try {
+      test.function();
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+      std::cout << "[       OK ] " << test.name << " (" << ms << " ms)\n";
+    } catch (const std::exception &error) {
+      ++failed;
+      std::cout << "[  FAILED  ] " << test.name << " — " << error.what() << '\n';
+    } catch (...) {
+      ++failed;
+      std::cout << "[  FAILED  ] " << test.name << " — unknown exception\n";
+    }
+  }
+  std::cout << "cybersnapper-gui-tests: " << (failed ? "FAILED" : "PASSED") << " ("
+            << testRegistry().size() << " tests, " << failed << " failures)\n";
+  return failed ? 1 : 0;
+}

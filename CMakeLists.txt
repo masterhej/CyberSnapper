@@ -14,7 +14,6 @@ if(APPLE)
 endif()
 
 option(CYBERSNAPPER_BUILD_GUI "Build CyberSnapper Nuski desktop GUI" ON)
-option(CYBERSNAPPER_BUILD_GUI_TESTS "Build CyberSnapper GUI test executable" OFF)
 option(CYBERSNAPPER_BUILD_TESTS "Build native CyberSnapper tests" ON)
 set(CYBERSNAPPER_NUSKI_DIR "" CACHE PATH "Optional path to a local Nuski checkout")
 set(CYBERSNAPPER_NUSKI_GIT_REPOSITORY "https://github.com/cyberfracture/nuski.git" CACHE STRING "Nuski Git repository for FetchContent fallback")
