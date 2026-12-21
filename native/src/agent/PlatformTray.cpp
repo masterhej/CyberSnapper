@@ -1,16 +1,77 @@
 #include "agent/PlatformTray.h"
 
+#if defined(_WIN32) || defined(__linux__)
+#include "gui/LogoAsset.h"
+
+#include <nuski/gfx/image.h>
+
+#include <cstdint>
+#include <utility>
+#include <vector>
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <wingdi.h>
 
 #include <algorithm>
-#include <utility>
+#include <array>
+#elif defined(__linux__)
+#include "core/PlatformUtil.h"
+
+#include <nuski/desktop/dbus_session.h>
+#include <nuski/desktop/notification.h>
+#include <nuski/desktop/tray.h>
+
+#include <filesystem>
+#include <system_error>
 #endif
 
 namespace CyberSnapper {
+
+#if defined(_WIN32) || defined(__linux__)
+namespace {
+
+constexpr unsigned kTraySize = 64;
+
+nuski::gfx::Image decodeTrayIcon() {
+  const auto logo = nuski::gfx::decodePng(Assets::kLogoPng);
+  if (!logo || logo->width != logo->height || logo->width < kTraySize || logo->width % kTraySize != 0 ||
+      logo->pixels.size() != static_cast<std::size_t>(logo->width) * logo->height * 4)
+    return {};
+
+  // Average each box in premultiplied space, then return straight-alpha RGBA.
+  const unsigned box = logo->width / kTraySize;
+  const unsigned samples = box * box;
+  nuski::gfx::Image icon{kTraySize, kTraySize, {}};
+  icon.pixels.resize(kTraySize * kTraySize * 4);
+  for (unsigned y = 0; y < kTraySize; ++y) {
+    for (unsigned x = 0; x < kTraySize; ++x) {
+      unsigned rgb[3]{};
+      unsigned alpha = 0;
+      for (unsigned dy = 0; dy < box; ++dy) {
+        for (unsigned dx = 0; dx < box; ++dx) {
+          const auto *pixel = &logo->pixels[((y * box + dy) * logo->width + x * box + dx) * 4];
+          alpha += pixel[3];
+          for (unsigned c = 0; c < 3; ++c) rgb[c] += pixel[c] * pixel[3];
+        }
+      }
+      auto *out = &icon.pixels[(y * kTraySize + x) * 4];
+      if (alpha) {
+        for (unsigned c = 0; c < 3; ++c)
+          out[c] = static_cast<std::uint8_t>((rgb[c] + alpha / 2) / alpha);
+      }
+      out[3] = static_cast<std::uint8_t>((alpha + samples / 2) / samples);
+    }
+  }
+  return icon;
+}
+
+} // namespace
+#endif
 
 #ifdef _WIN32
 namespace {
@@ -19,6 +80,39 @@ constexpr wchar_t kWindowClass[] = L"CyberSnapperAgentTray";
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kOpen = 1;
 constexpr UINT kQuit = 2;
+
+HICON createTrayIcon() {
+  const auto image = decodeTrayIcon();
+  if (image.pixels.empty()) return nullptr;
+
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = static_cast<LONG>(image.width);
+  info.bmiHeader.biHeight = -static_cast<LONG>(image.height);
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void *bits = nullptr;
+  ICONINFO icon{};
+  icon.fIcon = TRUE;
+  icon.hbmColor = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!icon.hbmColor) return nullptr;
+
+  // Top-down 32-bit Windows icons use premultiplied BGRA.
+  auto *bgra = static_cast<std::uint8_t *>(bits);
+  for (std::size_t i = 0; i < image.pixels.size(); i += 4) {
+    const auto alpha = image.pixels[i + 3];
+    for (unsigned c = 0; c < 3; ++c)
+      bgra[i + c] = static_cast<std::uint8_t>((image.pixels[i + 2 - c] * alpha + 127) / 255);
+    bgra[i + 3] = alpha;
+  }
+  const std::array<std::uint8_t, kTraySize * kTraySize / 8> mask{};
+  icon.hbmMask = CreateBitmap(kTraySize, kTraySize, 1, 1, mask.data());
+  HICON result = icon.hbmMask ? CreateIconIndirect(&icon) : nullptr;
+  if (icon.hbmMask) DeleteObject(icon.hbmMask);
+  DeleteObject(icon.hbmColor);
+  return result;
+}
 
 std::wstring wideText(const std::string &text) {
   const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
@@ -45,6 +139,7 @@ struct PlatformTray::Impl {
   nuski::EventLoop &loop;
   Callbacks callbacks;
   NOTIFYICONDATAW icon{};
+  HICON customIcon = nullptr;
   std::string status = "No active jobs";
   UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -82,6 +177,7 @@ struct PlatformTray::Impl {
       if (self && self->icon.hWnd == window) {
         self->loop.setWaitHook({});
         Shell_NotifyIconW(NIM_DELETE, &self->icon);
+        if (self->customIcon) DestroyIcon(std::exchange(self->customIcon, nullptr));
         self->icon = {};
         self->callbacks = {};
       }
@@ -117,7 +213,8 @@ bool PlatformTray::start(Callbacks callbacks) {
   if (!icon.hWnd) return false;
   icon.uID = 1;
   icon.uCallbackMessage = kTrayMessage;
-  icon.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+  state.customIcon = createTrayIcon();
+  icon.hIcon = state.customIcon ? state.customIcon : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
   setText(icon.szTip, "CyberSnapper Agent");
   if (!state.addIcon()) {
     DestroyWindow(icon.hWnd);
@@ -164,6 +261,68 @@ void PlatformTray::showNotification(const std::string &title, const std::string 
   icon.dwInfoFlags = NIIF_INFO;
   icon.uFlags = NIF_INFO;
   Shell_NotifyIconW(NIM_MODIFY, &icon);
+}
+
+#elif defined(__linux__)
+
+struct PlatformTray::Impl {
+  explicit Impl(nuski::EventLoop &owner) : loop(owner) {}
+
+  nuski::EventLoop &loop;
+  // DesktopNotification borrows its session, so declare the session first.
+  std::unique_ptr<nuski::desktop::DbusSession> notifySession;
+  std::unique_ptr<nuski::desktop::SystemTrayIcon> tray;
+  std::unique_ptr<nuski::desktop::DesktopNotification> notification;
+  std::vector<nuski::ScopedConnection> connections;
+};
+
+PlatformTray::PlatformTray(nuski::EventLoop &loop) : m_impl(std::make_unique<Impl>(loop)) {}
+
+bool PlatformTray::start(Callbacks callbacks) {
+  stop();
+  if (Platform::getEnv("DBUS_SESSION_BUS_ADDRESS").empty()) {
+    const std::filesystem::path runtime = Platform::getEnv("XDG_RUNTIME_DIR");
+    std::error_code ec;
+    if (runtime.empty() || !std::filesystem::exists(runtime / "bus", ec)) return false;
+  }
+
+  constexpr char kDesktopEntry[] = "net.cyberbrand.CyberSnapper";
+  auto &state = *m_impl;
+  nuski::desktop::TrayOptions options;
+  options.title = "CyberSnapper Agent";
+  options.iconName = kDesktopEntry;
+  options.icon = decodeTrayIcon();
+  options.menu = {{"open", "Open CyberSnapper"}, {"quit", "Quit Agent"}};
+  state.tray = std::make_unique<nuski::desktop::SystemTrayIcon>(state.loop, std::move(options));
+  if (callbacks.openGui) state.connections.push_back(state.tray->activated.connect(callbacks.openGui));
+  state.connections.push_back(state.tray->menuActionTriggered.connect([callbacks](const std::string &id) {
+    if (id == "open" && callbacks.openGui) callbacks.openGui();
+    if (id == "quit" && callbacks.quitAgent) callbacks.quitAgent();
+  }));
+
+  nuski::desktop::NotificationOptions notifyOptions;
+  notifyOptions.appName = "CyberSnapper";
+  notifyOptions.iconName = kDesktopEntry;
+  notifyOptions.desktopEntry = kDesktopEntry;
+  state.notifySession = std::make_unique<nuski::desktop::DbusSession>(state.loop);
+  state.notification =
+      std::make_unique<nuski::desktop::DesktopNotification>(*state.notifySession, std::move(notifyOptions));
+  if (callbacks.openGui) state.connections.push_back(state.notification->clicked.connect(callbacks.openGui));
+  // The tray registers asynchronously, so isAvailable() may still be false.
+  return true;
+}
+
+void PlatformTray::stop() {
+  m_impl->connections.clear();
+  m_impl->notification.reset();
+  m_impl->tray.reset();
+  m_impl->notifySession.reset();
+}
+
+void PlatformTray::setQueueStatus(int, int) {}
+
+void PlatformTray::showNotification(const std::string &title, const std::string &message) {
+  if (m_impl->notification) m_impl->notification->show(title, message);
 }
 
 #else

@@ -1,7 +1,8 @@
 #include "core/PlatformUtil.h"
 
+#include <nuski/core/crypto.h>
 #include <nuski/core/fs.h>
-#include <nuski/core/process.h>
+#include <nuski/desktop/open_external.h>
 
 #include <algorithm>
 #include <array>
@@ -32,7 +33,6 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
-#include <shellapi.h>
 #endif
 
 #ifdef __APPLE__
@@ -166,39 +166,12 @@ std::filesystem::path autostartPath() {
 #ifdef _WIN32
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"CyberSnapperAgent";
-
-std::string windowsError(DWORD code) {
-  return "Windows error " + std::to_string(static_cast<unsigned long>(code));
-}
 #endif
 
-bool shellOpenTarget(const std::string &target, std::string *error) {
-  if (error) error->clear();
-#ifdef _WIN32
-  const std::wstring file = wideFromUtf8(target);
-  if (file.empty()) {
-    if (error) *error = "The target path is invalid";
-    return false;
-  }
-  SHELLEXECUTEINFOW info{};
-  info.cbSize = sizeof(info);
-  info.lpVerb = L"open";
-  info.lpFile = file.c_str();
-  info.nShow = SW_SHOWNORMAL;
-  if (ShellExecuteExW(&info) && reinterpret_cast<INT_PTR>(info.hInstApp) > 32) return true;
-  const DWORD code = GetLastError();
-  if (error) *error = code == ERROR_SUCCESS ? "The operating system could not open the target"
-                                            : windowsError(code);
+bool openExternalTarget(std::string_view target, std::string *error) {
+  if (nuski::desktop::openExternal(target)) return true;
+  if (error) *error = "The operating system could not open the target";
   return false;
-#else
-#ifdef __APPLE__
-  const std::string opener = "open";
-#else
-  const std::string opener = "xdg-open";
-#endif
-  if (!nuski::core::Process::spawnDetached(opener, {target}, {}, error)) return false;
-  return true;
-#endif
 }
 
 } // namespace
@@ -300,23 +273,11 @@ std::vector<std::uint8_t> secureRandomBytes(std::size_t count) {
 }
 
 std::string base64UrlEncode(const std::uint8_t *data, std::size_t size) {
-  static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  std::string out;
-  std::size_t reserve = size;
-  if (size <= (std::numeric_limits<std::size_t>::max() - 2) / 4) reserve = (size * 4 + 2) / 3;
-  out.reserve(reserve);
-  for (std::size_t i = 0; i < size; i += 3) {
-    const std::uint32_t first = data[i];
-    const bool hasSecond = i + 1 < size;
-    const bool hasThird = i + 2 < size;
-    const std::uint32_t second = hasSecond ? data[i + 1] : 0;
-    const std::uint32_t third = hasThird ? data[i + 2] : 0;
-    const std::uint32_t block = (first << 16) | (second << 8) | third;
-    out += alphabet[(block >> 18) & 0x3f];
-    out += alphabet[(block >> 12) & 0x3f];
-    if (hasSecond) out += alphabet[(block >> 6) & 0x3f];
-    if (hasThird) out += alphabet[block & 0x3f];
-  }
+  if (!data || size == 0) return {};
+  std::string out = nuski::core::base64Encode({data, size});
+  std::replace(out.begin(), out.end(), '+', '-');
+  std::replace(out.begin(), out.end(), '/', '_');
+  while (out.ends_with('=')) out.pop_back();
   return out;
 }
 
@@ -541,7 +502,7 @@ bool openDesktopPath(const std::filesystem::path &path, std::string *error) {
   std::error_code ec;
   std::filesystem::path absolute = std::filesystem::absolute(path, ec);
   if (ec) absolute = path;
-  return shellOpenTarget(pathUtf8(absolute), error);
+  return openExternalTarget(pathUtf8(absolute), error);
 }
 
 bool openDesktopUrl(std::string_view url, std::string *error) {
@@ -553,7 +514,7 @@ bool openDesktopUrl(std::string_view url, std::string *error) {
     if (error) *error = "Only explicit http and https URLs can be opened";
     return false;
   }
-  return shellOpenTarget(std::string(url), error);
+  return openExternalTarget(url, error);
 }
 
 bool autostartEnabled() {

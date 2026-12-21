@@ -4,6 +4,7 @@
 #include "core/HttpsClient.h"
 #include "core/TimeUtil.h"
 
+#include <nuski/core/crypto.h>
 #include <nuski/core/fs.h>
 
 #include <chrono>
